@@ -30,3 +30,7 @@ wheels-vllm/
 
 # run log written by make play-local
 last_run.log
+run_*.log
+
+# autoresearch results (per-branch, untracked)
+results.tsv

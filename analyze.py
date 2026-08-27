@@ -7,6 +7,7 @@ call, inputs and outputs). This script rebuilds the run from them::
 
     python analyze.py                 # summary of last_run.log
     python analyze.py run.log -t 40   # last 40 agent events
+    python analyze.py run_*.log       # several parallel runs: one per-game table
     python analyze.py --errors        # every distinct sandbox error, with its snippet
     python analyze.py --reasoning     # last model reasoning excerpt
     python analyze.py --memory        # last MEMORY.md written by the model
@@ -43,9 +44,12 @@ def parse_log(path):
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     plain, agent, blocks = [], [], []
-    i, n = 0, len(lines)
+    i, n, game = 0, len(lines), None
     while i < n:
         line = lines[i]
+        g = GAME_LINE.match(line)
+        if g:
+            game = g.group(3)
         if BLOCK_START.match(line):
             j = i + 1
             while j < n and not BLOCK_START.match(lines[j]) and not AGENT_LINE.match(lines[j]) \
@@ -56,7 +60,9 @@ def parse_log(path):
             continue
         m = AGENT_LINE.match(line)
         if m:
-            agent.append(parse_agent(m.group(1), m.group(2)))
+            event = parse_agent(m.group(1), m.group(2))
+            event["game"] = game
+            agent.append(event)
         else:
             plain.append(line)
         i += 1
@@ -240,6 +246,37 @@ def analyze(plain, agent, blocks, replays=()):
         "last_state": next((e.get("state") for e in reversed(agent) if e.get("state")), None),
         "last_levels": next((e.get("levels") for e in reversed(agent) if e.get("levels")), None),
     }
+    per_game = OrderedDict()
+    for g in summary["games"]:
+        per_game[g] = {"game": g, "actions": 0, "levels": 0, "first_level": None,
+                       "minutes": 0.0, "state": None, "investigations": 0, "snippets": 0, "errors": 0}
+    for e in agent:
+        row = per_game.get(e.get("game"))
+        if row is None:
+            continue
+        if e["kind"] == "play":
+            row["actions"] += 1
+            row["state"] = e.get("state")
+        elif e["kind"] == "level":
+            row["levels"] += 1
+            if row["first_level"] is None:
+                row["first_level"] = row["actions"]
+        elif e["kind"] == "investigate_done":
+            row["investigations"] += 1
+        elif e["kind"] == "snippet":
+            row["snippets"] += 1
+            row["errors"] += " error=" in e["message"]
+    for g, row in per_game.items():
+        evs = [e for e in agent if e.get("game") == g]
+        row["minutes"] = round(elapsed(evs) / 60, 1)
+    for r in summary["final_summary"]:
+        row = per_game.get(r["game"])
+        if row:
+            row["state"], row["levels"], row["actions"] = r["state"], r["levels"], r["actions"]
+    summary["per_game"] = list(per_game.values())
+    summary["total_levels"] = sum(r["levels"] for r in per_game.values())
+    summary["first_levels"] = "/".join("-" if r["first_level"] is None else str(r["first_level"])
+                                       for r in per_game.values())
     last_play = plays[-1]["time"] if plays else None
     if last_play and agent:
         summary["agent"]["seconds_since_last_action"] = (to_seconds(agent[-1]["time"]) - to_seconds(last_play)) % 86400
@@ -338,6 +375,17 @@ def print_report(summary, agent, args):
     if summary["score"]:
         print(f"score   : {summary['score']}")
 
+    if summary["per_game"]:
+        print()
+        print(f"{'game':8} {'levels':>6} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
+              f"{'snippets':>8} {'errors':>6}  state")
+        for r in summary["per_game"]:
+            print(f"{r['game']:8} {r['levels']:6} {('-' if r['first_level'] is None else r['first_level']):>11} "
+                  f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
+                  f"{r['errors']:6}  {r['state'] or '?'}")
+        print(f"{'TOTAL':8} {summary['total_levels']:6} {summary['first_levels']:>11} "
+              f"{sum(r['actions'] for r in summary['per_game']):7} "
+              f"{sum(r['minutes'] for r in summary['per_game']):7.1f}")
     print()
     print(f"agent   : {a['events']} events over {fmt_seconds(a['elapsed_s'])} "
           f"({a['first']} → {a['last']}), last state={a['last_state']} levels={a['last_levels']}")
@@ -400,7 +448,7 @@ def print_report(summary, agent, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("log", nargs="?", default="last_run.log")
+    parser.add_argument("logs", nargs="*", default=["last_run.log"], metavar="log")
     parser.add_argument("-t", "--tail", type=int, default=12, help="agent events to show (0 for none)")
     parser.add_argument("--errors", action="store_true", help="show every distinct sandbox error with its snippet")
     parser.add_argument("--reasoning", action="store_true", help="show the last model reasoning excerpt")
@@ -408,14 +456,51 @@ def main():
     parser.add_argument("--memory", action="store_true", help="show the last MEMORY.md update")
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     args = parser.parse_args()
-    if not Path(args.log).exists():
-        sys.exit(f"no such log: {args.log}")
-    plain, agent, blocks = parse_log(args.log)
-    summary = analyze(plain, agent, blocks, parse_replays(args.log))
+    for log in args.logs:
+        if not Path(log).exists():
+            sys.exit(f"no such log: {log}")
+    summaries = []
+    for log in args.logs:
+        plain, agent, blocks = parse_log(log)
+        summaries.append((log, analyze(plain, agent, blocks, parse_replays(log)), agent))
     if args.json:
-        print(json.dumps(summary, indent=2, default=str))
+        print(json.dumps([s for _, s, _ in summaries] if len(summaries) > 1 else summaries[0][1],
+                         indent=2, default=str))
         return
-    print_report(summary, agent, args)
+    if len(summaries) == 1:
+        print_report(summaries[0][1], summaries[0][2], args)
+        return
+    print_combined(summaries, args)
+
+
+def print_combined(summaries, args):
+    """Several logs (one game each, run in parallel): one table, then a short block per log."""
+    rows = [r for _, s, _ in summaries for r in s["per_game"]]
+    print(f"{'game':8} {'levels':>6} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
+          f"{'snippets':>8} {'errors':>6}  state")
+    for r in rows:
+        print(f"{r['game']:8} {r['levels']:6} {('-' if r['first_level'] is None else r['first_level']):>11} "
+              f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
+              f"{r['errors']:6}  {r['state'] or '?'}")
+    first = "/".join("-" if r["first_level"] is None else str(r["first_level"]) for r in rows)
+    print(f"{'TOTAL':8} {sum(r['levels'] for r in rows):6} {first:>11} {sum(r['actions'] for r in rows):7} "
+          f"{max((r['minutes'] for r in rows), default=0):7.1f}  (minutes = longest game, they ran in parallel)")
+    for log, s, agent in summaries:
+        a = s["agent"]
+        print()
+        print(f"{log}: {', '.join(s['games']) or '?'}  {s['scorecard_url'] or ''}")
+        for r in s["replays"]:
+            if r["replay_url"]:
+                print(f"  replay {r['replay_url']}")
+        if s["crash"]:
+            print(f"  CRASH: {s['crash']}")
+        print(f"  {a['actions_played']} actions {a['actions_by_id']}, {a['investigations']} investigations, "
+              f"{a['snippets']} snippets ({a['snippet_errors']} errored), {a['memory_updates']} memory updates, "
+              f"last state={a['last_state']} levels={a['last_levels']}")
+        for e in s["sandbox_errors"][:3]:
+            print(f"  {e['count']:3}x {e['error']}")
+        for e in (agent[-args.tail:] if args.tail else []):
+            print(f"    {e['time']} {e['message']}")
 
 
 if __name__ == "__main__":

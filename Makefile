@@ -23,7 +23,7 @@ KAGGLE_USER     := yoansallami
 GAME            ?=
 STEPS           ?= 200
 
-.PHONY: help setup play-local pull-sample notebook submit status verify-local clean _check-kaggle wheels push-wheels wheels-vllm push-wheels-vllm
+.PHONY: help setup play-local play-parallel pull-sample notebook submit status verify-local clean _check-kaggle wheels push-wheels wheels-vllm push-wheels-vllm
 
 _check-kaggle:
 	@if [ ! -s .kaggle/access_token ]; then \
@@ -55,6 +55,14 @@ setup: ## One-time install: venv, arc-agi, kaggle CLI, clone framework
 
 play-local: ## Run agent/my_agent.py against ALL games (or GAME=ls20 for a single one)
 	$(VENV_PY) scripts/play_local.py $(if $(GAME),--game $(GAME)) --max-steps $(STEPS)
+
+GAMES           ?= ls20 tr87 vc33 ft09
+play-parallel: ## One process per game in GAMES, in parallel, logs in run_<game>.log
+	@for g in $(GAMES); do \
+	  echo "starting $$g -> run_$$g.log"; \
+	  $(VENV_PY) scripts/play_local.py --game $$g --max-steps $(STEPS) > run_$$g.log 2>&1 & \
+	done; wait; echo "all games finished"; \
+	$(VENV_PY) analyze.py $(foreach g,$(GAMES),run_$(g).log) -t 0
 
 verify-local: ## Quick smoke test: 50 steps on ls20 + vc33 only
 	$(VENV_PY) scripts/play_local.py --game ls20,vc33 --max-steps 50

@@ -342,141 +342,12 @@ Only the ids in `inputs["available_actions"]` are playable now.
 - Coordinates come from code, never from reading a render: use `find_objects`, `np.nonzero`, `np.argwhere` or `diff_grid` to get x/y and bboxes. Counting characters in a `render_grid` row to find a column is slow and error-prone; a render is only for a quick look at a region you have already located numerically.
 - The first level of a game is the easiest one, don't over complicate it. Once you understand the game mechanics
 and verified them with `verify_world_model` commit a final plan to finish the level.
-- Frames are plain dicts, always read through `inputs`: `inputs["frames"]` (oldest first), `inputs["latest_frame"]`, `inputs["available_actions"]`. There is no bare `frames` or `latest_frame` name. A frame's `"frame"` field is a LIST of sub-frames (shape `(n, 64, 64)`, several on a level clear), never a grid: the current grid is `frame["frame"][-1]`, the grid a level was cleared on is `frame["frame"][0]`. Cast NumPy scalars with `int(...)` before `%d`/`str` formatting.
-
-## Code examples
-
-Orient: read the recent steps and the state of the model. A frame dict looks like
-`{{"frame": [<64x64 grid>, ...], "state": "NOT_FINISHED", "levels_completed": 0,
-"action_input": {{"id": 3, "data": {{}}}}, "available_actions": [1, 2, 3, 4]}}`;
-`action_input` is the action that PRODUCED the frame (`id` 0 is RESET, ACTION6
-carries `x`/`y` in `data`).
-
-```python
-import numpy as np
-frames = inputs["frames"]
-shown = [f for f in frames if f["frame"]]         # failures index into this list
-latest = inputs["latest_frame"]
-grid = np.array(latest["frame"][-1])              # current 64x64 grid
-print(latest["state"], latest["levels_completed"], latest["action_input"]["id"], latest["action_input"]["data"])
-print(inputs["available_actions"])
-print(explain_frames(frames, last=10))
-report = verify_world_model(frames)
-print({{k: report[k] for k in ("checked", "passed", "failed", "unknown", "uncertainty")}})
-for f in report["failures"][:3] + report["predicate_failures"][:3]:
-    print(f)
-```
-
-Inspect one step in code, never by eyeballing the full board; if you need a
-reading of the whole board, ask a sub-LM for it (see Sub-LM helpers).
-
-```python
-import numpy as np
-shown = [f for f in inputs["frames"] if f["frame"]]
-before, after = np.array(shown[-2]["frame"][-1]), np.array(shown[-1]["frame"][-1])
-print(shown[-1]["action_input"]["id"], shown[-1]["action_input"]["data"])
-changed = diff_grid(before, after)            # (x, y, before, after) tuples
-print(len(changed), changed[:10])
-xs, ys = [c[0] for c in changed], [c[1] for c in changed]
-if changed:
-    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
-    print(render_grid(before, x0, y0, x1, y1))
-    print(render_grid(after, x0, y0, x1, y1))
-```
-
-Read the whole board through a sub-LM, never with your own eyes: only its
-short answer enters your context.
-
-```python
-import numpy as np
-grid = np.array(inputs["latest_frame"]["frame"][-1])
-out = llm_query(
-    "This is a 64x64 grid of an unknown puzzle game, one digit or letter per cell "
-    "(a=10, b=11, c=12, ...), rows labelled by y, columns by x from 0.\\n"
-    + render_grid(grid)
-    + "\\nList every distinct object as `colour, x<c0>-<c1>, y<r0>-<r1>, guessed role`, "
-    "one per line, and finish with one line each for the likely avatar, goal and HUD."
-)
-if not out.get("error"):
-    print(out["result"])                      # a dozen lines, not 4k cells
-```
-
-Locate objects, in the whole grid or in a region of interest.
-
-```python
-import numpy as np
-grid = np.array(inputs["latest_frame"]["frame"][-1])
-for obj in find_objects(grid)[:8]:
-    print(obj["color"], obj["size"], obj["bbox"], obj["centroid"])
-print(find_objects(grid, roi=(0, 0, 63, 3)))   # e.g. a strip along the top edge
-print(find_objects(grid, color=8))              # only the red components
-```
-
-Write a rule as a self-contained top-level function, then verify it.
-
-```python
-def world_model_action1(grid):
-    """Predict the grid after ACTION1: the red avatar moves one row up.
-
-    Args:
-        grid (np.ndarray): Current 64x64 grid of colour ids.
-
-    Returns:
-        np.ndarray: Complete next grid, including the timer strip.
-    """
-    import numpy as np
-    g = np.array(grid)
-    ys, xs = np.nonzero(g == 8)               # the avatar colour, say
-    g[ys, xs] = 0
-    g[np.clip(ys - 1, 0, 63), xs] = 8         # moves one row up
-    return g
-
-print(verify_world_model(inputs["frames"])["failures"][:3])
-```
-
-Test a hypothesis on one recorded step before touching history-wide checks.
-
-```python
-import numpy as np
-shown = [f for f in inputs["frames"] if f["frame"]]
-before, after = np.array(shown[-2]["frame"][-1]), np.array(shown[-1]["frame"][-1])
-predicted = world_model(before, shown[-1]["action_input"]["id"])
-wrong = diff_grid(predicted["grid"], after)
-print(predicted["state"], len(wrong), wrong[:10])
-```
-
-Ask a sub-LM for candidate mechanics, one prompt per failing action, then test them yourself.
-
-```python
-import numpy as np
-shown = [f for f in inputs["frames"] if f["frame"]]
-report = verify_world_model(inputs["frames"])
-prompts = []
-for f in report["failures"][:4]:
-    b, a = np.array(shown[f["step"]]["frame"][-1]), np.array(shown[f["step"] + 1]["frame"][-1])
-    region = (20, 20, 40, 40)                 # the bbox of the wrong cells, say
-    prompts.append("Action %d turned this region:\\n%s\\ninto:\\n%s\\nList 3 candidate rules, one per line."
-                   % (f["action"], render_grid(b, *region), render_grid(a, *region)))
-out = llm_query_batched(prompts)
-if not out.get("error"):
-    for p, r in zip(prompts, out["result"]):
-        if not r.startswith("[error]"):
-            print(r)
-```
-
-Record what you learned with the `update_memory` tool (not in a snippet),
-for example `update_memory(content="- ACTION1 moves the red avatar one row up
-(checked)", old="- ACTION1: assumed up")`. Then submit from a snippet.
-
-```python
-submit(result=plan(inputs["frames"], inputs["latest_frame"]))
-```
-
-Or hand-write a single deliberate probe when frames cannot separate two hypotheses.
-
-```python
-submit(result={{"actions": [{{"id": 6, "data": {{"x": 12, "y": 40}}}}]}})
-```
+- Frames are plain dicts, always read through `inputs`: `inputs["frames"]` (oldest first), `inputs["latest_frame"]`, `inputs["available_actions"]`. There is no bare `frames` or `latest_frame` name. A frame's `"frame"` field is a LIST of sub-frames (shape `(n, 64, 64)`, several on a level clear), never a grid: the current grid is `frame["frame"][-1]`, the grid a level was cleared on is `frame["frame"][0]`. A frame dict looks like \
+`{{"frame": [<64x64 grid>, ...], "state": "NOT_FINISHED", "levels_completed": 0, "action_input": {{"id": 3, "data": {{}}}}, "available_actions": [1, 2, 3, 4]}}`; \
+`action_input` is the action that PRODUCED the frame (`id` 0 is RESET, ACTION6 carries `x`/`y` in `data`). \
+Cast NumPy scalars with `int(...)` before `%d`/`str` formatting.
+- Submit from a snippet: `submit(result=plan(inputs["frames"], inputs["latest_frame"]))`, or a hand-written probe \
+`submit(result={{"actions": [{{"id": 6, "data": {{"x": 12, "y": 40}}}}]}})`.
 
 Constraints: 
 - Empty snippets do nothing; the sandbox has no network or package installation; 
@@ -2384,11 +2255,16 @@ class MyAgent(Agent):
         model = os.getenv("HOSTED_VLLM_MODEL", "hosted_vllm/Qwen/Qwen3-8B")
         api_base = os.getenv("HOSTED_VLLM_API_BASE", "http://localhost:8000/v1")
         LOG.info("init game=%s model=%s max_actions=%d", self.game_id, model, self.MAX_ACTIONS)
-        self.language_model = synalinks.LanguageModel(model=model, api_base=api_base)
+        # Name every Synalinks module after the game so the debug blocks of
+        # several games (parallel runs, or one log with many games) can be
+        # told apart: `Module Name: clm_ls20`, `tool_calls_generator_clm_ls20`...
+        tag = re.sub(r"\W+", "_", str(self.game_id)).strip("_").lower()
+        self.language_model = synalinks.LanguageModel(model=model, api_base=api_base, name=f"lm_{tag}")
         self.sub_language_model = synalinks.LanguageModel(
             model=model,
             api_base=api_base,
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            name=f"sub_lm_{tag}",
         )
         self.plan: List[dict] = []
         self.last_frame = None
@@ -2436,11 +2312,12 @@ class MyAgent(Agent):
                 max_llm_calls=MAX_LLM_CALLS,
                 return_inputs_with_trajectory=False,
                 reasoning_effort="medium",
+                name=f"clm_{tag}",
             )(inputs)
             return synalinks.Program(
                 inputs=inputs,
                 outputs=outputs,
-                name="world_model_investigator",
+                name=f"investigator_{tag}",
                 description="Investigate the frames, update the world model, and return the action plan.",
             )
 
