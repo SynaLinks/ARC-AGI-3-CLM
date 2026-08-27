@@ -17,21 +17,2360 @@ Contract (enforced by the ARC-AGI-3-Agents framework):
   - Implement `is_done(frames, latest_frame) -> bool`.
   - Implement `choose_action(frames, latest_frame) -> GameAction`.
 """
-from __future__ import annotations
 
+import asyncio
+import logging
+import os
 import random
 import time
-from typing import Any
+import warnings
+from typing import Any, List, Optional
 
-from arcengine import FrameData, GameAction, GameState
+from arcengine import ActionInput, FrameData, GameAction, GameState
+
+import ast
+import builtins
+import copy
+import inspect
+import re
+import sys
+import textwrap
+from collections import Counter
+from enum import Enum
+from pathlib import Path
+from typing import Literal
+
+# litellm reads LITELLM_LOG at import time; set it before synalinks imports it.
+os.environ.setdefault("LITELLM_LOG", "WARNING")
+import synalinks  # noqa: E402
 
 # When run inside the ARC-AGI-3-Agents framework (locally or on Kaggle)
 # the `agents` package is on sys.path, so this import resolves.
 from agents.agent import Agent
 
+synalinks.enable_logging()
+
+def _load_dotenv() -> None:
+    """Load a `.env` file so secrets stay out of the code.
+
+    Searches this file's directory and its parents, then the CWD. Existing
+    environment variables always win. Uses python-dotenv when available and
+    falls back to a minimal KEY=VALUE parser so this file stays self-contained.
+    """
+    here = Path(__file__).resolve().parent
+    candidates = [d / ".env" for d in (here, *here.parents)] + [Path.cwd() / ".env"]
+    env_path = next((c for c in candidates if c.is_file()), None)
+    if env_path is None:
+        return
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(env_path, override=False)
+        return
+    except ImportError:
+        pass
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_dotenv()
+
+# Silence litellm's chatty INFO output (LITELLM_LOG is set above, before import).
+for _name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "litellm", "httpx"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
+# Agent progress log: one `[AGENT] <time> key=value ...` line per event on
+# stderr, so `analyze.py` can rebuild a run's timeline from `last_run.log`.
+LOG = logging.getLogger("my_agent")
+if not LOG.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("[AGENT] %(asctime)s %(message)s", "%H:%M:%S"))
+    LOG.addHandler(_handler)
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
+
+# Ephemeral runtime state only: keep the primitive graph in RAM.
+# Do not point this at a filesystem path for Kaggle submissions.
+DEFAULT_GRAPH_URI = "ladybug://:memory:"
+BUILTINS = set(dir(builtins))
+
+MAX_ITERATIONS = 15
+TIMEOUT = 120
+MAX_LLM_CALLS = 5
+MEMORY_FILE = "MEMORY.md"
+ACTIONS = [1, 2, 3, 4, 5, 6, 7]
+
+class GameFrames(synalinks.DataModel):
+    """Planner input containing native ARC-AGI-3 frame data.
+
+    Attributes:
+        frames (List[FrameData]): Every frame shown by the game, oldest first.
+            Each frame's ``action_input`` is patched with the action that
+            produced it.
+        latest_frame (FrameData): Frame from which the next moves will be
+            played.
+        available_actions (List[int]): Action ids (1-7) the game offers on
+            ``latest_frame``; the plan may only use these.
+    """
+    frames: List[FrameData] = synalinks.Field(
+        description=(
+            "Native ARC-AGI-3 FrameData history. `action_input` identifies "
+            "the action that produced each frame."
+        ),
+    )
+    latest_frame: FrameData = synalinks.Field(
+        description="Native ARC-AGI-3 FrameData for the current frame.",
+    )
+    available_actions: List[int] = synalinks.Field(
+        description=(
+            "Action ids (1-7) the game offers right now; 6 is the click. "
+            "Submitted actions outside this list are discarded."
+        ),
+    )
+
+
+class ActionPlan(synalinks.DataModel):
+    """The actions the CLM commits to play next, in order.
+
+    Attributes:
+        actions (List[ActionInput]): Actions to play, first one first, each
+            the engine's own ``ActionInput`` (``id`` 1-7, ``data`` holding
+            ``x``/``y`` for ACTION6). The locked ``plan`` primitive returns
+            exactly this shape.
+    """
+    actions: List[ActionInput] = synalinks.Field(
+        description="The actions to play next, in order.",
+    )
+
+################################################################################
+## Prompts and templates
+################################################################################
+
+COLORMAP = (
+    "Color palette (cell value → rendered color): 0=white, 1=light-grey, "
+    "2=grey, 3=dark-grey, 4=charcoal, 5=black, 6=magenta, 7=pink, "
+    "8=red, 9=blue, a=cyan, b=yellow, c=orange, d=maroon, e=green, "
+    "f=purple. Treat them as opaque IDs; the names are just for reference."
+)
+
+MEMORY_TEMPLATE = """# Memory
+
+A briefing for the next session, which wakes up with this file and the
+library but none of this session's reasoning. Keep it a briefing, never a
+journal: short lines, and delete what proved wrong instead of leaving it.
+Positions are written `(x=<col>, y=<row>)` and boxes `x<c0>-<c1>, y<r0>-<r1>`,
+matching `grid[y, x]` and `render_grid(grid, x0, y0, x1, y1)`.
+
+## Levels description
+<!-- Which levels have been completed at least once, and a concise 
+description of each of them -->
+
+## Working model
+<!-- the controls, the mechanics, the objective — each marked `checked`
+     (verified against the frames) or `assumed`; which world_model_* rules
+     and predicates are written and pass verify_world_model -->
+
+## Working memory
+<!-- this level: where the avatar/pieces are, what was tried, and one
+     "ruled out: <specific falsified probe>" line per falsified probe -->
+"""
+
+FINAL_INSTRUCTIONS = """Return the action plan to play next. The result must
+have one field, `actions`: a list of `{"id": <1-7>, "data": {...}}` in play
+order, ACTION6 carrying `x`/`y` in `data`. Normally this is exactly `plan(inputs["frames"],
+inputs["latest_frame"])` over the world model you just improved."""
+
+INSTRUCTIONS_TEMPLATE = f'''You are discovering an unknown 64x64 grid puzzle.
+{COLORMAP}
+Your job is to discover and encode the game's rules in these functions:
+`world_model_action*`, `is_won`, and `is_game_over`.
+There are no instructions: you must discover the game's mechanics, objective, and \
+controls by experimenting and observing.
+
+## Your memory: MEMORY.md
+
+You maintain a memory across attempts in `/MEMORY.md`. Each run starts with
+no recollection of the previous ones: everything you learned survives only
+through this file and the primitive library. It is a briefing for your next
+self, not a journal, and it has three sections:
+
+- **Levels description**: Which levels have been completed at least once,
+  and a concise description of each.
+- **Working model**: Your current best understanding of the game\
+  the controls, the mechanics, and the objective each
+  marked `verified` (verified against the frames using `verify_world_model`) 
+  or `assumed`;
+- **Working memory**: Your current attempt — the level, the avatar's position, 
+  your plan and next step, what you have tried, and what this level's evidence \
+  has ruled out, this is destined to your future self on next run.
+
+Read it first on every run with `read_memory()` tool, and update it with
+`update_memory(...)` tool, whenever you check or falsify something, update it
+before you submit. Keep it short, mark facts rather than narrating attempts, delete
+what proved wrong instead of leaving it. When a level is completed, keep the
+model and clear the working memory for the next level.
+
+Update memory at the moment you learn something, not at the end of the turn:
+the run can be cut off at any point, and every fact that is only in your
+reasoning is lost. In particular, do the `update_memory` call BEFORE any
+further analysis or snippet when:
+- `levels_completed` went up since the previous frames: record in **Levels
+  description** what was done to clear the level (the final position or
+  action that triggered it) and the objective it reveals, promote the
+  objective to `checked` in **Working model**, delete every hypothesis it
+  falsified, and clear **Working memory** for the new level.
+- a probe falsified a hypothesis: replace the hypothesis line with a
+  "ruled out: ..." line right away.
+- a probe written as the next step has been played and answered: replace
+  the "NEXT: ..." line with its outcome and the new next step. A working
+  memory whose next step is already done sends the next turn back through
+  the same analysis.
+- a `world_model_*` rule or predicate starts (or stops) passing
+  `verify_world_model`.
+A memory that still lists a falsified objective as the plan is worse than an
+empty one: your next self will follow it.
+
+## Tools
+
+- search_primitives: search for python primitives stored in your long-term memory
+- read_primitives: read python primitives (including its dependencies)
+- read_memory: read `/MEMORY.md`
+- update_memory: replace `/MEMORY.md`, or one exact substring of it with `old`
+- run_python_code: run a snippet in the persistent sandbox; only printed output comes back
+
+A TOOL IS NOT A SANDBOX PRIMITIVE, NEVER CALL THEM FROM A PYTHON SNIPPET.
+You can perform multiple search at once and read the memory in the same turn.
+
+## Primitives
+
+Python functions ONLY defined in the sandbox; call them from snippets using `run_python_code`:
+
+- render_grid, diff_grid, find_objects: inspect a grid or a region of it
+- explain_frames: summarize the recorded steps
+- world_model: apply an action id to a grid with your `world_model_action*` rules
+- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures
+- plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
+- llm_query, llm_query_batched: ask a sub-LM, see below
+- submit: hand in the action plan and end the run
+
+Every top-level function you define in a snippet using `run_python_code` becomes a primitive too.
+Give each one a Google-style docstring (summary line, `Args:`, `Returns:`):
+`search_primitives` matches on it, so an undocumented primitive is lost to
+your next run.
+
+### Sub-LM helpers
+
+Two recursive helpers are defined inside the sandbox and are only callable
+from `run_python_code` snippets:
+
+- `llm_query(prompt)` sends one prompt to a sub-LM and returns
+  `{{"result": <text>}}`.
+- `llm_query_batched(prompts)` sends a list of prompts concurrently and
+  returns `{{"result": [<text-or-error>, ...]}}` in input order. A failed
+  prompt comes back as a string starting with `[error]`; skip those entries.
+  Prefer it to a Python loop of `llm_query` calls.
+
+You have a hard budget of {{max_llm_calls}} sub-LM calls per run, shared by
+both helpers. When it is exhausted they return
+`{{"result": <empty>, "error": "<msg>"}}` without consuming quota, so check
+`error` before using `result`. The sub-LM sees only the prompt you pass, not
+your context, the frames, or the library.
+
+Use them for semantic work on evidence you have already carved out with
+code, never for arithmetic or diffs that NumPy does exactly. A sub-LM is
+also how you LOOK at a board: never print a full 64x64 `render_grid` into
+your own context. A full render is 4k cells of mostly background that
+contaminates every later step of your reasoning; hand it to a sub-LM
+instead, inside the snippet, and print only its short answer (a list of
+objects with colour, bbox and a guessed role, or an answer to one precise
+question). Keep your own context for numbers: `find_objects`, `diff_grid`,
+`describe_change`, and small `render_grid` crops of a region you already
+located. Typical uses:
+
+- Send the full initial board (or the whole current level) to a sub-LM and
+  ask for an inventory of objects and a guess at the avatar, the goal and
+  the HUD; then verify each guess with code.
+- Give a sub-LM a compact `describe_change` or `diff_grid` summary of one
+  step and ask for candidate mechanics, then test each candidate with
+  `verify_world_model` yourself.
+- Batch one prompt per action id, each carrying the rendered before/after
+  of that action's failing steps, to get independent hypotheses in parallel.
+- Ask for a plain-language reading of a rendered object or region when its
+  role in the puzzle is unclear.
+
+Pass only the relevant grids or summaries (rendered with `render_grid`, or a
+cell list), not the whole history. Use a sub-LM answer as an hypothesis never
+to check against historical data (`verify_world_model` is here for that).
+
+## Hints
+
+- Never act blindly. Every action must carry a stated hypothesis and a prediction of its result; if \
+you cannot predict what an action will do, work it out in python first, or take exactly one deliberate \
+probe. Firing a burst of actions to see what happens is not exploration an \
+action taken without a prediction is a wasted action and a failure of process.
+- Do all spatial work in python using `run_python_code` to parse boards, inspect changes, locate objects, \
+and count cells. Never eyeball full 64x64 boards; boards at full scale are easy to misread.
+- Form explicit hypotheses about what each action does and what the goal is; test the cheapest discriminating 
+check next prefer a computation to a live action submitted whenever one can separate your hypotheses. 
+When evidence contradicts a hypothesis, drop it — do not lock in early.
+- Hypotheses are cheap to test against history and expensive to test with actions. Before building a \
+plan on a hypothesis, verify it with `verify_world_model`: check that it reproduces every relevant recorded frame.
+- Reaching what looks like the goal without winning means the win depends on something \
+`is_won` ignores. Before probing again, use `diff_grid` on the recorded frames around the near-miss: \
+the regions that differ are the candidates for that hidden variable; add the relevant one to `is_won`.
+- Explore, then submit. While an action's effect is still uncertain, probe with a single action \
+and keep the plan short (3-8 actions) so you get feedback quickly. Once a probe \
+confirms how a mechanic behaves, stop re-probing and submit the `plan`, if your world model is correct, \
+it should one shot the game. A single-action plan is only for a deliberate probe; once you \
+understand a mechanic, do not advance it one action at a time. A submit for each single click is \
+the most common way a run stalls, so batch every move whose result you can already predict. If an \
+action produced no change or a bad outcome, do not simply repeat it; form a new hypothesis, for why the \
+result would differ and update your world model before submitting again.
+- ACTION1-ACTION5 are abstract inputs (often up/down/left/right/interact, but verify per game). ACTION6 \
+takes grid coordinates x and y (0-63, x is column, y is row). ACTION7 is often undo.
+Only the ids in `inputs["available_actions"]` are playable now.
+- Coordinate convention, everywhere (memory, snippets, primitives): `x` is the column, `y` is the row, `grid[y, x]` indexes a cell, and `render_grid(grid, x0, y0, x1, y1)` prints rows labelled by `y` with `x` running left to right. Always write positions as `(x=<col>, y=<row>)` and boxes as `x<col0>-<col1>, y<row0>-<row1>`; never bare `(a, b)` pairs, and never row-first.
+- A full-width or full-height strip hugging a board edge that changes on most steps is a \
+  timer or step budget, not gameplay; it should be tracked as a deadline, not treated as evidence an action worked.
+- Coordinates come from code, never from reading a render: use `find_objects`, `np.nonzero`, `np.argwhere` or `diff_grid` to get x/y and bboxes. Counting characters in a `render_grid` row to find a column is slow and error-prone; a render is only for a quick look at a region you have already located numerically.
+- The first level of a game is the easiest one, don't over complicate it. Once you understand the game mechanics
+and verified them with `verify_world_model` commit a final plan to finish the level.
+- Frames are plain dicts, always read through `inputs`: `inputs["frames"]` (oldest first), `inputs["latest_frame"]`, `inputs["available_actions"]`. There is no bare `frames` or `latest_frame` name. A frame's `"frame"` field is a LIST of sub-frames (shape `(n, 64, 64)`, several on a level clear), never a grid: the current grid is `frame["frame"][-1]`, the grid a level was cleared on is `frame["frame"][0]`. Cast NumPy scalars with `int(...)` before `%d`/`str` formatting.
+
+## Code examples
+
+Orient: read the recent steps and the state of the model. A frame dict looks like
+`{{"frame": [<64x64 grid>, ...], "state": "NOT_FINISHED", "levels_completed": 0,
+"action_input": {{"id": 3, "data": {{}}}}, "available_actions": [1, 2, 3, 4]}}`;
+`action_input` is the action that PRODUCED the frame (`id` 0 is RESET, ACTION6
+carries `x`/`y` in `data`).
+
+```python
+import numpy as np
+frames = inputs["frames"]
+shown = [f for f in frames if f["frame"]]         # failures index into this list
+latest = inputs["latest_frame"]
+grid = np.array(latest["frame"][-1])              # current 64x64 grid
+print(latest["state"], latest["levels_completed"], latest["action_input"]["id"], latest["action_input"]["data"])
+print(inputs["available_actions"])
+print(explain_frames(frames, last=10))
+report = verify_world_model(frames)
+print({{k: report[k] for k in ("checked", "passed", "failed", "unknown", "uncertainty")}})
+for f in report["failures"][:3] + report["predicate_failures"][:3]:
+    print(f)
+```
+
+Inspect one step in code, never by eyeballing the full board; if you need a
+reading of the whole board, ask a sub-LM for it (see Sub-LM helpers).
+
+```python
+import numpy as np
+shown = [f for f in inputs["frames"] if f["frame"]]
+before, after = np.array(shown[-2]["frame"][-1]), np.array(shown[-1]["frame"][-1])
+print(shown[-1]["action_input"]["id"], shown[-1]["action_input"]["data"])
+changed = diff_grid(before, after)            # (x, y, before, after) tuples
+print(len(changed), changed[:10])
+xs, ys = [c[0] for c in changed], [c[1] for c in changed]
+if changed:
+    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+    print(render_grid(before, x0, y0, x1, y1))
+    print(render_grid(after, x0, y0, x1, y1))
+```
+
+Read the whole board through a sub-LM, never with your own eyes: only its
+short answer enters your context.
+
+```python
+import numpy as np
+grid = np.array(inputs["latest_frame"]["frame"][-1])
+out = llm_query(
+    "This is a 64x64 grid of an unknown puzzle game, one digit or letter per cell "
+    "(a=10, b=11, c=12, ...), rows labelled by y, columns by x from 0.\\n"
+    + render_grid(grid)
+    + "\\nList every distinct object as `colour, x<c0>-<c1>, y<r0>-<r1>, guessed role`, "
+    "one per line, and finish with one line each for the likely avatar, goal and HUD."
+)
+if not out.get("error"):
+    print(out["result"])                      # a dozen lines, not 4k cells
+```
+
+Locate objects, in the whole grid or in a region of interest.
+
+```python
+import numpy as np
+grid = np.array(inputs["latest_frame"]["frame"][-1])
+for obj in find_objects(grid)[:8]:
+    print(obj["color"], obj["size"], obj["bbox"], obj["centroid"])
+print(find_objects(grid, roi=(0, 0, 63, 3)))   # e.g. a strip along the top edge
+print(find_objects(grid, color=8))              # only the red components
+```
+
+Write a rule as a self-contained top-level function, then verify it.
+
+```python
+def world_model_action1(grid):
+    """Predict the grid after ACTION1: the red avatar moves one row up.
+
+    Args:
+        grid (np.ndarray): Current 64x64 grid of colour ids.
+
+    Returns:
+        np.ndarray: Complete next grid, including the timer strip.
+    """
+    import numpy as np
+    g = np.array(grid)
+    ys, xs = np.nonzero(g == 8)               # the avatar colour, say
+    g[ys, xs] = 0
+    g[np.clip(ys - 1, 0, 63), xs] = 8         # moves one row up
+    return g
+
+print(verify_world_model(inputs["frames"])["failures"][:3])
+```
+
+Test a hypothesis on one recorded step before touching history-wide checks.
+
+```python
+import numpy as np
+shown = [f for f in inputs["frames"] if f["frame"]]
+before, after = np.array(shown[-2]["frame"][-1]), np.array(shown[-1]["frame"][-1])
+predicted = world_model(before, shown[-1]["action_input"]["id"])
+wrong = diff_grid(predicted["grid"], after)
+print(predicted["state"], len(wrong), wrong[:10])
+```
+
+Ask a sub-LM for candidate mechanics, one prompt per failing action, then test them yourself.
+
+```python
+import numpy as np
+shown = [f for f in inputs["frames"] if f["frame"]]
+report = verify_world_model(inputs["frames"])
+prompts = []
+for f in report["failures"][:4]:
+    b, a = np.array(shown[f["step"]]["frame"][-1]), np.array(shown[f["step"] + 1]["frame"][-1])
+    region = (20, 20, 40, 40)                 # the bbox of the wrong cells, say
+    prompts.append("Action %d turned this region:\\n%s\\ninto:\\n%s\\nList 3 candidate rules, one per line."
+                   % (f["action"], render_grid(b, *region), render_grid(a, *region)))
+out = llm_query_batched(prompts)
+if not out.get("error"):
+    for p, r in zip(prompts, out["result"]):
+        if not r.startswith("[error]"):
+            print(r)
+```
+
+Record what you learned with the `update_memory` tool (not in a snippet),
+for example `update_memory(content="- ACTION1 moves the red avatar one row up
+(checked)", old="- ACTION1: assumed up")`. Then submit from a snippet.
+
+```python
+submit(result=plan(inputs["frames"], inputs["latest_frame"]))
+```
+
+Or hand-write a single deliberate probe when frames cannot separate two hypotheses.
+
+```python
+submit(result={{"actions": [{{"id": 6, "data": {{"x": 12, "y": 40}}}}]}})
+```
+
+Constraints: 
+- Empty snippets do nothing; the sandbox has no network or package installation; 
+- Use the standard library, numpy, and provided primitives, include imports inside the top-level primitives\
+  to keep them self-contained.
+- You have {{max_iterations}} turns budget to submit a plan.
+- Keep the last 4 turns to submit the plan and update your memory!
+'''
+
+################################################################################
+## Primitives library as dependency graph
+################################################################################
+
+class PrimitiveStatus(str, Enum):
+    DEFINED = "defined"
+    VERIFIED = "verified"
+    LOCKED = "locked"
+
+
+class Primitive(synalinks.Entity):
+    """Reusable Python primitive stored as a graph entity.
+
+    Attributes:
+        label (Literal["Primitive"]): Graph label for primitive nodes.
+        name (str): Primitive name and primary key.
+        signature (str): Function signature extracted from source.
+        docstring (str): Function docstring used for search and inspection.
+        source (str): Self-contained source code, including required imports.
+        status (PrimitiveStatus): Lifecycle state controlling verification and
+            mutability.
+    """
+    label: Literal["Primitive"] = "Primitive"
+    name: str = synalinks.Field(
+        description="The primitive name, the node's primary key.",
+    )
+    signature: str = synalinks.Field(
+        description="The primitive signature, e.g. `def add(a: int, b: int) -> int:`.",
+    )
+    docstring: str = synalinks.Field(
+        default="",
+        description="The primitive docstring: what it does, for whom, with what units.",
+    )
+    source: str = synalinks.Field(
+        default="",
+        description="The primitive's source, with the imports it needs.",
+    )
+    status: PrimitiveStatus = synalinks.Field(
+        default=PrimitiveStatus.DEFINED,
+        description=(
+            "'defined' (implemented), 'verified' (implemented and executed "
+            "successfully) or 'locked' (verified and frozen: rewrites and deletes are "
+            "refused)."
+        ),
+    )
+
+class DependsOn(synalinks.Relation):
+    """Call dependency relation between two primitives.
+
+    Attributes:
+        label (Literal["DependsOn"]): Graph label for dependency edges.
+        subj (Primitive): Caller primitive.
+        obj (Primitive): Callee primitive.
+    """
+    label: Literal["DependsOn"] = "DependsOn"
+    subj: Primitive
+    obj: Primitive
+
+
+Primitive.model_rebuild()
+DependsOn.model_rebuild()
+
+PRIMITIVES = {}
+
+
+def primitive(func=None, *, status="verified"):
+    """Registers a hand-written function as a seed primitive.
+
+    The decorated function is returned unchanged. The decorator records its
+    source, without the decorator line, and the top-level imports from its
+    module in ``PRIMITIVES``. ``DependencyGraph.seed_library`` later persists
+    that registry into the graph.
+
+    Seed primitives should be general, self-contained, and preferably
+    documented, because primitive search matches names and docstrings.
+
+    Args:
+        func (Callable | None): Function to register. When omitted, returns a
+            decorator.
+        status (str | PrimitiveStatus): Initial primitive status. Use
+            ``"verified"`` for tested seeds, ``"defined"`` for untested seeds,
+            and ``"locked"`` for verified seeds that must not be rewritten.
+
+    Returns:
+        Callable: The original function, or a decorator when ``func`` is
+        omitted.
+    """
+
+    def register(func):
+        source = textwrap.dedent(inspect.getsource(func))
+        body = ast.parse(source).body[0]
+        imports = []
+        module = sys.modules.get(func.__module__)
+        try:
+            module_source = inspect.getsource(module)
+            lines = module_source.splitlines()
+            imports = [
+                "\n".join(lines[node.lineno - 1:node.end_lineno]).rstrip()
+                for node in ast.parse(module_source).body
+                if isinstance(node, (ast.Import, ast.ImportFrom))
+            ]
+        except (OSError, TypeError, SyntaxError):
+            pass
+        PRIMITIVES[func.__name__] = {
+            "source": "\n".join(source.splitlines()[body.lineno - 1:]).rstrip(),
+            "imports": imports,
+            "status": PrimitiveStatus(status),
+        }
+        return func
+
+    return register if func is None else register(func)
+
+
+class DependencyGraph:
+    """Provides CRUD access to Python primitives and dependency edges.
+
+    Args:
+        knowledge_base (synalinks.KnowledgeBase | None): Optional Synalinks
+            knowledge base to use directly.
+        graph_uri (str): Graph storage URI used when creating a knowledge base.
+        wipe_on_start (bool): Whether to wipe the graph when creating a
+            knowledge base.
+    """
+
+    def __init__(
+        self, *, knowledge_base=None, graph_uri=DEFAULT_GRAPH_URI, wipe_on_start=False
+    ):
+        if (
+            knowledge_base is None
+            and graph_uri.startswith("ladybug://")
+            and graph_uri != "ladybug://:memory:"
+        ):
+            # Ladybug opens file-backed graphs but does not create their directory.
+            Path(graph_uri[len("ladybug://"):]).parent.mkdir(parents=True, exist_ok=True)
+        self.knowledge_base = knowledge_base or synalinks.KnowledgeBase(
+            graph_uri=graph_uri,
+            entity_models=[Primitive],
+            relation_models=[DependsOn],
+            wipe_on_start=wipe_on_start,
+            name="primitives_library",
+        )
+        self.knowledge_base._require_graph_adapter()
+
+    async def seed_library(self, registry=None, *, overwrite=False):
+        """Seeds the graph with registered primitives.
+
+        Seed primitives are written as one program, with imports before
+        function definitions, so seeds can depend on each other. Existing
+        primitives are kept by default to avoid undoing runtime repairs. Locked
+        seeds are refreshed when their stored source differs from the registry.
+
+        Args:
+            registry (Mapping[str, dict] | None): Mapping of primitive names to
+                seed entries. Defaults to the global ``PRIMITIVES`` registry.
+            overwrite (bool): Whether to rewrite existing primitives from the
+                registry.
+
+        Returns:
+            dict: A dictionary with operation status, seeded names, kept names,
+            and any refused definitions.
+        """
+        registry = PRIMITIVES if registry is None else registry
+        if not registry:
+            return {"ok": True, "seeded": [], "kept": []}
+        found = await self.knowledge_base.get_entity(list(registry), label="Primitive")
+        stored_source = {}
+        for name, entity in zip(registry, found):
+            source = (entity or {}).get("source") or ""
+            stored_source[name] = source[source.find("def "):] if "def " in source else None
+        known = {name for name, source in stored_source.items() if source is not None}
+        fresh = {
+            name: entry for name, entry in registry.items()
+            if overwrite or name not in known or (
+                entry["status"] == PrimitiveStatus.LOCKED
+                and stored_source[name] != entry["source"]
+            )
+        }
+        kept = sorted(set(registry) - set(fresh))
+        if not fresh:
+            return {"ok": True, "seeded": [], "kept": kept}
+        imports = dict.fromkeys(
+            statement for entry in fresh.values() for statement in entry["imports"]
+        )
+        program = "\n".join(
+            [*imports, "", *(entry["source"] + "\n" for entry in fresh.values())]
+        )
+        written = await self.update_primitives(program, allow_locked=True)
+        if not written["ok"]:
+            return {"ok": False, "error": written["error"], "kept": kept}
+        stored = set(written["stored"])
+        await self.verify_primitives([
+            name for name, entry in fresh.items()
+            if name in stored and entry["status"] == PrimitiveStatus.VERIFIED
+        ])
+        await self.lock_primitives([
+            name for name, entry in fresh.items()
+            if name in stored and entry["status"] == PrimitiveStatus.LOCKED
+        ])
+        return {
+            "ok": True,
+            "seeded": sorted(fresh),
+            "kept": kept,
+            "refused": written["refused"],
+        }
+
+    async def update_primitives(self, program, *, allow_locked=False):
+        """Upserts top-level functions from a Python program.
+
+        Only top-level function definitions and the imports they reference are
+        stored. Other top-level statements are ignored. Stored dependency edges
+        are rewired to match the accepted function bodies.
+
+        Args:
+            program (str): Python source containing primitive definitions.
+            allow_locked (bool): Whether locked primitives may be rewritten.
+
+        Returns:
+            dict: A dictionary containing ``ok``, stored primitive names, and
+            refused definitions, or an error for invalid source.
+        """
+        text = program.strip("\n")
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as exc:
+            return {
+                "ok": False,
+                "error": (
+                    f"SyntaxError at line {exc.lineno}, column {exc.offset}: {exc.msg}"
+                ),
+            }
+        lines = text.splitlines()
+        imports, defs = {}, []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs.append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports.update(dict.fromkeys(
+                    (a.asname or a.name.split(".")[0] for a in node.names),
+                    "\n".join(lines[node.lineno - 1:node.end_lineno]).rstrip(),
+                ))
+        if not defs:
+            return {"ok": True, "stored": [], "refused": {}}
+        duplicates = sorted(
+            name
+            for name, count in Counter(node.name for node in defs).items()
+            if count > 1
+        )
+        if duplicates:
+            return {
+                "ok": False,
+                "error": f"{duplicates} defined more than once. One primitive per name.",
+            }
+        private = next((node.name for node in defs if node.name.startswith("_")), None)
+        if private is not None:
+            return {
+                "ok": False,
+                "error": (
+                    "Primitive names must not start with an underscore "
+                    f"(got {private!r})."
+                ),
+            }
+
+        analyses = []
+        for node in defs:
+            bound, loads, attribute_bases = BUILTINS | {node.name}, [], set()
+            for child in ast.walk(node):
+                kind = type(child)
+                if kind is ast.Name:
+                    if type(child.ctx) is ast.Load:
+                        loads.append(child)
+                    else:
+                        bound.add(child.id)
+                elif kind is ast.Attribute:
+                    if type(child.value) is ast.Name:
+                        attribute_bases.add(id(child.value))
+                elif kind is ast.arguments:
+                    args = [*child.posonlyargs, *child.args, *child.kwonlyargs,
+                            *filter(None, (child.vararg, child.kwarg))]
+                    bound |= {a.arg for a in args}
+                elif kind in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+                    bound.add(child.name)
+                elif kind in (ast.Import, ast.ImportFrom):
+                    bound |= {a.asname or a.name.split(".")[0] for a in child.names}
+                elif kind is ast.ExceptHandler and child.name:
+                    bound.add(child.name)
+                elif kind in (ast.MatchAs, ast.MatchStar) and child.name:
+                    bound.add(child.name)
+                elif kind is ast.MatchMapping and child.rest:
+                    bound.add(child.rest)
+            free = {}
+            for load in loads:
+                if load.id not in bound:
+                    free[load.id] = (
+                        free.get(load.id, False) or id(load) not in attribute_bases
+                    )
+            needed = list(dict.fromkeys(imports[n] for n in free if n in imports))
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            source = "\n".join(lines[start - 1:node.end_lineno]).rstrip()
+            clone = copy.copy(node)
+            clone.decorator_list, clone.body = [], [ast.Expr(ast.Constant(...))]
+            analyses.append({
+                "name": node.name,
+                "signature": ast.unparse(clone).splitlines()[0].strip(),
+                "docstring": ast.get_docstring(node) or "",
+                "source": "\n".join([*needed, "", source]) if needed else source,
+                "references": [
+                    n for n, bare in free.items() if bare and n not in imports
+                ],
+            })
+
+        references = list(dict.fromkeys(
+            reference for analysis in analyses for reference in analysis["references"]
+        ))
+        wanted = list(dict.fromkeys(
+            [*(analysis["name"] for analysis in analyses), *references]
+        ))
+        found = await self.knowledge_base.get_entity(wanted, label="Primitive")
+        existing = {
+            name: entity.get_json()
+            for name, entity in zip(wanted, found)
+            if entity is not None
+        }
+
+        defined = {analysis["name"] for analysis in analyses}
+        internal_callers, unresolved, blocked = {}, {}, {}
+        for analysis in analyses:
+            name = analysis["name"]
+            unresolved[name] = {
+                reference for reference in analysis["references"]
+                if reference not in existing and reference not in defined
+            }
+            blocked[name] = set()
+            for reference in analysis["references"]:
+                if reference in defined and reference != name:
+                    internal_callers.setdefault(reference, []).append(name)
+        refused = {
+            name: (
+                "locked: this primitive is frozen and cannot be rewritten. "
+                "Build on it under a new name."
+            )
+            for name in defined
+            if not allow_locked
+            and existing.get(name, {}).get("status") == PrimitiveStatus.LOCKED
+        }
+        queue = list(dict.fromkeys([
+            *refused,
+            *(name for name in defined if unresolved[name]),
+        ]))
+        while queue:
+            name = queue.pop(0)
+            if name not in refused:
+                reasons = []
+                if unresolved[name]:
+                    reasons.append(
+                        f"uses {sorted(unresolved[name])}, which are neither its "
+                        "parameters, nor imports it makes, nor primitives. A stored "
+                        "primitive is preloaded on its own and sees nothing else: pass "
+                        "these in as parameters, or define them inside it."
+                    )
+                if blocked[name]:
+                    reasons.append(
+                        f"depends on {sorted(blocked[name])}, whose definitions in "
+                        "this update were not stored."
+                    )
+                refused[name] = " ".join(reasons)
+            for caller in internal_callers.get(name, []):
+                if caller not in refused:
+                    blocked[caller].add(name)
+                    queue.append(caller)
+        analyses = [a for a in analyses if a["name"] not in refused]
+        names = [analysis["name"] for analysis in analyses]
+        if not names:
+            return {"ok": True, "stored": [], "refused": refused}
+
+        primitives = {
+            analysis["name"]: Primitive(
+                name=analysis["name"],
+                signature=analysis["signature"],
+                docstring=analysis["docstring"],
+                source=analysis["source"],
+                status=PrimitiveStatus.DEFINED,
+            )
+            for analysis in analyses
+        }
+        await self.knowledge_base.update_entities(list(primitives.values()))
+
+        await self.knowledge_base.cypher(
+            "MATCH (s:Primitive)-[r:DependsOn]->(:Primitive) "
+            "WHERE s.name IN $names DELETE r",
+            params={"names": names},
+            read_only=False,
+        )
+        relations = [
+            DependsOn(
+                subj=primitives[analysis["name"]],
+                obj=primitives.get(reference) or Primitive(**existing[reference]),
+            )
+            for analysis in analyses
+            for reference in analysis["references"]
+        ]
+        if relations:
+            await self.knowledge_base.update_relations(relations)
+        return {"ok": True, "stored": names, "refused": refused}
+
+    async def search_primitives(self, *, pattern="", limit=20):
+        """Searches primitives by name or docstring.
+
+        Args:
+            pattern (str): Case-insensitive regular expression. Empty lists all
+                primitives up to ``limit``.
+            limit (int): Maximum number of results.
+
+        Returns:
+            list[dict[str, str]]: A list of dictionaries containing primitive
+            names and docstrings.
+
+        Raises:
+            ValueError: If ``pattern`` is not a valid regular expression.
+        """
+        limit = max(1, limit)
+        if pattern.strip():
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"Invalid pattern: {exc}") from exc
+            hits = await self.knowledge_base.entity_regex_search(
+                f"[\\s\\S]*(?:{pattern})[\\s\\S]*",
+                label="Primitive",
+                fields=["name", "docstring"],
+                case_sensitive=False,
+                k=limit,
+            )
+            rows = sorted((hit["node"] for hit in hits), key=lambda row: row["name"])
+        else:
+            rows = await self.knowledge_base.cypher(
+                "MATCH (n:Primitive) RETURN n.name AS name, n.docstring AS docstring "
+                f"ORDER BY n.name LIMIT {limit}"
+            )
+        return [{"name": row["name"], "docstring": row["docstring"]} for row in rows]
+
+    async def read_primitives(self, names):
+        """Reads primitives as one dependency-ordered Python program.
+
+        Args:
+            names (Iterable[str]): Primitive names to read. An empty iterable
+                reads all known primitives.
+
+        Returns:
+            dict: ``"program"`` with the source for the requested primitives,
+            dependencies before callers, plus the included names in that same
+            order under ``"verified"`` and ``"locked"``. Requested names the
+            library does not hold are listed under ``"unknown"``.
+        """
+        rows, status = {}, {}
+        for row in await self.knowledge_base.cypher(
+            "MATCH (n:Primitive) RETURN n.name AS name, n.source AS source, "
+            "n.status AS status"
+        ):
+            rows[row["name"]], status[row["name"]] = row["source"], row["status"]
+        dependencies = {}
+        for edge in await self.knowledge_base.cypher(
+            "MATCH (s:Primitive)-[:DependsOn]->(o:Primitive) "
+            "RETURN s.name AS caller, o.name AS callee"
+        ):
+            dependencies.setdefault(edge["caller"], []).append(edge["callee"])
+        known = set(rows)
+        order, seen = [], set()
+
+        def visit(name):
+            if name in seen or name not in known:
+                return
+            seen.add(name)
+            for callee in sorted(dependencies.get(name, [])):
+                visit(callee)
+            order.append(name)
+
+        for name in names or sorted(known):
+            visit(name)
+        return {
+            "program": "\n\n".join(rows[name] for name in order if rows[name]),
+            "verified": [n for n in order if status[n] == PrimitiveStatus.VERIFIED],
+            "locked": [n for n in order if status[n] == PrimitiveStatus.LOCKED],
+            "unknown": [n for n in names if n not in known],
+        }
+
+    async def verify_primitives(self, names, *, follow_dependencies=False):
+        """Promotes primitives to verified status.
+
+        Args:
+            names (Iterable[str]): Primitive names to verify.
+            follow_dependencies (bool): Whether to also verify dependency
+                closure.
+
+        Returns:
+            dict: A dictionary containing found targets and newly promoted
+            names.
+        """
+        targets = list(dict.fromkeys(names))
+        if not targets:
+            return {"targets": [], "promoted": []}
+        if follow_dependencies:
+            known = {
+                row["name"]
+                for row in await self.knowledge_base.cypher(
+                    "MATCH (n:Primitive) RETURN n.name AS name"
+                )
+            }
+            dependencies = {}
+            for edge in await self.knowledge_base.cypher(
+                "MATCH (s:Primitive)-[:DependsOn]->(o:Primitive) "
+                "RETURN s.name AS caller, o.name AS callee"
+            ):
+                dependencies.setdefault(edge["caller"], []).append(edge["callee"])
+            order, seen = [], set()
+
+            def visit(name):
+                if name in seen or name not in known:
+                    return
+                seen.add(name)
+                for callee in sorted(dependencies.get(name, [])):
+                    visit(callee)
+                order.append(name)
+
+            for name in targets:
+                visit(name)
+            targets = order
+            if not targets:
+                return {"targets": [], "promoted": []}
+        found = await self.knowledge_base.get_entity(targets, label="Primitive")
+        records = [entity.get_json() for entity in found if entity is not None]
+        stale = [r for r in records if r["status"] == PrimitiveStatus.DEFINED]
+        if stale:
+            await self.knowledge_base.update_entities([
+                Primitive(**{**record, "status": PrimitiveStatus.VERIFIED})
+                for record in stale
+            ])
+        return {
+            "targets": sorted(record["name"] for record in records),
+            "promoted": sorted(record["name"] for record in stale),
+        }
+
+    async def verify_snippet(self, code):
+        """Verifies primitives actually called by an executed snippet.
+
+        Only direct name calls count. References such as ``print(render)`` are
+        ignored, as are calls inside function, class, or lambda bodies. Call
+        this only after the snippet has run without error.
+
+        Args:
+            code (str): Executed Python snippet to inspect.
+
+        Returns:
+            dict: The result of verifying called primitives and their
+            dependencies.
+        """
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return {"targets": [], "promoted": []}
+        stack, called = [tree], set()
+        while stack:
+            for node in ast.iter_child_nodes(stack.pop()):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    called.add(node.func.id)
+                if not isinstance(
+                    node,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+                ):
+                    stack.append(node)
+        return await self.verify_primitives(sorted(called), follow_dependencies=True)
+
+    async def lock_primitives(self, names):
+        """Locks primitives against rewrite and ordinary deletion.
+
+        Args:
+            names (Iterable[str]): Primitive names to lock.
+
+        Returns:
+            dict: A dictionary containing found targets, newly locked names,
+            and unknown names.
+        """
+        targets = list(dict.fromkeys(names))
+        if not targets:
+            return {"targets": [], "locked": [], "unknown": []}
+        found = await self.knowledge_base.get_entity(targets, label="Primitive")
+        records = [entity.get_json() for entity in found if entity is not None]
+        known = {record["name"] for record in records}
+        fresh = [r for r in records if r["status"] != PrimitiveStatus.LOCKED]
+        if fresh:
+            await self.knowledge_base.update_entities([
+                Primitive(**{**record, "status": PrimitiveStatus.LOCKED})
+                for record in fresh
+            ])
+        return {
+            "targets": sorted(known),
+            "locked": sorted(record["name"] for record in fresh),
+            "unknown": [name for name in targets if name not in known],
+        }
+
+    async def delete_primitives(self, names, *, force=False):
+        """Deletes primitives from the graph.
+
+        Locked primitives and primitives with outside callers are refused unless
+        ``force`` is true.
+
+        Args:
+            names (Iterable[str]): Primitive names to delete.
+            force (bool): Whether to delete locked primitives and strand callers.
+
+        Returns:
+            list[dict]: Per-name deletion reports.
+        """
+        if not names:
+            return []
+        found = await self.knowledge_base.get_entity(list(names), label="Primitive")
+        known = {name for name, entity in zip(names, found) if entity is not None}
+        locked = {
+            name for name, entity in zip(names, found)
+            if entity is not None and entity.get("status") == PrimitiveStatus.LOCKED
+        }
+        dependents = {}
+        for edge in await self.knowledge_base.cypher(
+            "MATCH (s:Primitive)-[:DependsOn]->(o:Primitive) "
+            "RETURN s.name AS caller, o.name AS callee"
+        ):
+            dependents.setdefault(edge["callee"], []).append(edge["caller"])
+        reports = []
+        for name in names:
+            if name not in known:
+                reports.append(
+                    {"ok": False, "name": name, "error": f"Unknown primitive {name!r}."}
+                )
+                continue
+            callers = sorted(set(dependents.get(name, [])) - set(names))
+            if name in locked and not force:
+                reports.append({
+                    "ok": False,
+                    "name": name,
+                    "error": f"{name!r} is locked. Pass force=true to delete it anyway.",
+                })
+            elif callers and not force:
+                reports.append({
+                    "ok": False,
+                    "name": name,
+                    "error": (
+                        f"{name!r} is called by {callers}. Rewrite them first, "
+                        "or pass force=true."
+                    ),
+                })
+            else:
+                await self.knowledge_base.delete_entity(name, label="Primitive")
+                reports.append({"ok": True, "name": name})
+        return reports
+    
+################################################################################
+## Seeded Primitives
+################################################################################
+
+@primitive(status="locked")
+def render_grid(grid, x0=0, y0=0, x1=None, y1=None):
+    """Render a grid region as compact hexadecimal cell IDs.
+
+    Args:
+        grid (array-like): Two-dimensional grid-like value whose cells are
+            colour IDs 0-15.
+        x0 (int): Inclusive left column of the region.
+        y0 (int): Inclusive top row of the region.
+        x1 (int | None): Inclusive right column. Defaults to the grid's last
+            column.
+        y1 (int | None): Inclusive bottom row. Defaults to the grid's last row.
+
+    Returns:
+        str: Newline-delimited rows prefixed by row numbers. Cell values are
+        rendered as hexadecimal characters ``0``-``9`` and ``a``-``f``.
+    """
+    import numpy as np
+    grid = np.asarray(grid)
+    x1 = grid.shape[1] - 1 if x1 is None else min(x1, grid.shape[1] - 1)
+    y1 = grid.shape[0] - 1 if y1 is None else min(y1, grid.shape[0] - 1)
+    x0, y0 = max(0, x0), max(0, y0)
+    digits = "0123456789abcdef"
+    return "\n".join(
+        f"{y:02d} " + "".join(digits[int(v)] for v in grid[y, x0:x1 + 1])
+        for y in range(y0, y1 + 1)
+    )
+
+
+@primitive(status="locked")
+def diff_grid(grid_a, grid_b):
+    """Return changed cells in the shared extent of two grids.
+
+    Args:
+        grid_a (array-like): First two-dimensional grid-like value, indexed as
+            ``[y, x]``.
+        grid_b (array-like): Second two-dimensional grid-like value, indexed as
+            ``[y, x]``.
+
+    Returns:
+        list[tuple[int, int, int, int]]: Row-major ``(x, y, before, after)``
+        tuples. Cells outside the smaller grid's extent are not compared.
+    """
+    import numpy as np
+    a, b = np.asarray(grid_a), np.asarray(grid_b)
+    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+    a, b = a[:h, :w], b[:h, :w]
+    return [(int(x), int(y), int(a[y, x]), int(b[y, x])) for y, x in np.argwhere(a != b)]
+
+
+@primitive(status="locked")
+def describe_grid(grid):
+    """Summarize a grid's dimensions and colour frequencies.
+
+    Args:
+        grid (array-like): Two-dimensional grid-like value whose cells are
+            colour IDs.
+
+    Returns:
+        str: Compact string containing ``<width>x<height>`` and one count per
+        colour, ordered by colour ID.
+    """
+    import numpy as np
+    grid = np.asarray(grid)
+    values, counts = np.unique(grid, return_counts=True)
+    return f"{grid.shape[1]}x{grid.shape[0]} grid, colours " + ", ".join(
+        f"{int(v)} x{int(c)}" for v, c in zip(values, counts)
+    )
+
+
+@primitive(status="locked")
+def describe_change(before, after):
+    """Summarize cell changes between two grids.
+
+    Args:
+        before (array-like): Grid state before a transition.
+        after (array-like): Grid state after a transition.
+
+    Returns:
+        str: ``"no change"`` when the shared extent is equal; otherwise a
+        string with the changed-cell count, bounding box, and up to six most
+        frequent colour transitions.
+    """
+    import numpy as np
+    a, b = np.asarray(before), np.asarray(after)
+    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+    a, b = a[:h, :w], b[:h, :w]
+    ys, xs = np.nonzero(a != b)
+    if not xs.size:
+        return "no change"
+    pairs, counts = np.unique(np.stack([a[ys, xs], b[ys, xs]], axis=1), axis=0,
+                              return_counts=True)
+    order = np.argsort(-counts, kind="stable")[:6]
+    transitions = ", ".join(
+        f"{int(pairs[i][0])}->{int(pairs[i][1])} x{int(counts[i])}" for i in order
+    )
+    return (
+        f"{xs.size} cells changed in box ({xs.min()},{ys.min()})-({xs.max()},{ys.max()})"
+        f"; colour {transitions}"
+    )
+
+
+@primitive(status="locked")
+def explain_frames(frames, last=10, unchanged=True):
+    """Render a compact transition history without printing full grids.
+
+    Args:
+        frames (list[dict]): Native ARC-AGI-3 ``FrameData`` observations.
+        last (int): Number of most recent transitions to show. Pass ``0`` to
+            show every transition.
+        unchanged (bool): Whether to emit each unchanged transition separately.
+
+    Returns:
+        str: Newline-delimited summary beginning with the initial grid. When
+        ``unchanged`` is false, unchanged transitions with no state or level
+        change are folded into one final count.
+    """
+    shown = [frame for frame in frames if frame.get("frame")]
+    if not shown:
+        return "no frame with a grid yet"
+    steps = list(zip(shown, shown[1:]))
+    if last:
+        steps = steps[-last:]
+    lines = ["start: " + describe_grid((steps[0][0] if steps else shown[0])["frame"][-1])]
+    skipped = 0
+    for index, (previous, current) in enumerate(steps, len(shown) - len(steps)):
+        action_input = current.get("action_input") or {}
+        data = action_input.get("data") or {}
+        action_id = int(action_input.get("id") or 0)
+        action = "RESET" if action_id == 0 else f"ACTION{action_id}"
+        if "x" in data:
+            action += f"@{data['x']},{data['y']}"
+        notes = []
+        if current.get("state") != previous.get("state"):
+            notes.append(f"state {previous.get('state')}->{current.get('state')}")
+        if current.get("levels_completed") != previous.get("levels_completed"):
+            notes.append(f"levels {previous.get('levels_completed')}->{current.get('levels_completed')}")
+        change = describe_change(previous["frame"][-1], current["frame"][-1])
+        if change == "no change" and not unchanged and not notes:
+            skipped += 1
+            continue
+        lines.append(f"#{index} {action}: {change}" + "".join(f"; {n}" for n in notes))
+    if skipped:
+        lines.append(f"({skipped} step(s) changed nothing)")
+    return "\n".join(lines)
+
+
+@primitive(status="locked")
+def background_color(grid, roi=None):
+    """Return the most frequent colour in a grid or inclusive region.
+
+    Args:
+        grid (array-like): Two-dimensional grid-like value.
+        roi (tuple[int, int, int, int] | None): Inclusive region of interest
+            ``(x0, y0, x1, y1)``, the same convention as ``render_grid`` and
+            ``find_objects``. Clamped to the grid. Defaults to the whole grid.
+
+    Returns:
+        int: Most frequent colour ID. Ties follow NumPy's ascending value
+            order. Returns ``0`` for an empty grid or an empty region.
+    """
+    import numpy as np
+    grid = np.asarray(grid)
+    if roi is not None and grid.ndim == 2:
+        h, w = grid.shape
+        x0, y0, x1, y1 = roi
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(w - 1, int(x1)), min(h - 1, int(y1))
+        if x1 < x0 or y1 < y0:
+            return 0
+        grid = grid[y0:y1 + 1, x0:x1 + 1]
+    if grid.size == 0:
+        return 0
+    values, counts = np.unique(grid, return_counts=True)
+    return int(values[np.argmax(counts)])
+
+
+@primitive(status="locked")
+def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, color=None):
+    """Extract colour-connected components from a grid.
+
+    Args:
+        grid (array-like): Two-dimensional grid-like value.
+        background (int | None): Colour to exclude. If omitted, uses
+            ``background_color`` of the region being searched.
+        connectivity (int): ``4`` for edge adjacency or ``8`` for edge and
+            corner adjacency.
+        colors (Iterable[int] | None): Optional colour IDs to retain before
+            component extraction.
+        roi (tuple[int, int, int, int] | None): Inclusive region of interest
+            ``(x0, y0, x1, y1)``, the same convention as ``render_grid``.
+            Detection runs on that crop only; components touching the ROI
+            edge are clipped to it. Defaults to the whole grid.
+        color (int | None): Shorthand for ``colors=[color]``: keep only
+            components of this one colour.
+
+    Returns:
+        list[dict]: Object dictionaries ordered by decreasing size. Each
+            dictionary has ``color``, ``cells``, ``size``, inclusive ``bbox``,
+            local boolean ``mask``, ``centroid``, ``center``, and ``radius``,
+            all in full-grid coordinates even when ``roi`` is given.
+    """
+    import numpy as np
+    from scipy import ndimage
+    grid = np.asarray(grid)
+    if color is not None:
+        colors = [int(color)] + [int(c) for c in (colors or [])]
+    h, w = grid.shape
+    ox, oy = 0, 0
+    if roi is not None:
+        x0, y0, x1, y1 = roi
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(w - 1, int(x1)), min(h - 1, int(y1))
+        if x1 < x0 or y1 < y0:
+            return []
+        grid = grid[y0:y1 + 1, x0:x1 + 1]
+        ox, oy = x0, y0
+    if background is None:
+        background = background_color(grid)
+    structure = np.ones((3, 3), dtype=bool) if connectivity == 8 else None
+    objects = []
+    for colour in np.unique(grid):
+        if colour == background or (colors is not None and colour not in colors):
+            continue
+        labels, count = ndimage.label(grid == colour, structure=structure)
+        for label, box in enumerate(ndimage.find_objects(labels), 1):
+            mask = labels[box] == label
+            ys, xs = np.nonzero(mask)
+            bbox = (box[1].start + ox, box[0].start + oy,
+                    box[1].stop - 1 + ox, box[0].stop - 1 + oy)
+            objects.append({
+                "color": int(colour),
+                "cells": [(int(x), int(y)) for y, x in zip(ys + bbox[1], xs + bbox[0])],
+                "size": int(mask.sum()),
+                "bbox": bbox,
+                "mask": mask,
+                "centroid": (float(xs.mean() + bbox[0]), float(ys.mean() + bbox[1])),
+                "center": ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2),
+                "radius": float(np.hypot(mask.shape[1], mask.shape[0]) / 2),
+            })
+    return sorted(objects, key=lambda o: -o["size"])
+
+
+@primitive(status="defined")
+def is_won(grid):
+    """Determine whether a grid shows the current level completed.
+
+    Level completion is what the recorded frames signal with an increased
+    ``levels_completed`` (or a ``"WIN"`` state on the last level).
+
+    Args:
+        grid (np.ndarray): Two-dimensional NumPy grid, recorded or predicted.
+
+    Returns:
+        bool: ``True`` exactly for level-completing grids, ``False`` otherwise.
+
+    Raises:
+        NotImplementedError: Until a game-specific rule has been inferred and
+            verified against recorded winning and non-winning frames.
+    """
+    raise NotImplementedError(
+        "is_won(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def is_game_over(grid):
+    """Determine whether a grid is a losing state.
+
+    A losing state is what the recorded frames signal with a ``"GAME_OVER"``
+    state.
+
+    Args:
+        grid (np.ndarray): Two-dimensional NumPy grid, recorded or predicted.
+
+    Returns:
+        bool: ``True`` exactly for losing grids and ``False`` otherwise.
+
+    Raises:
+        NotImplementedError: Until a game-specific rule has been inferred and
+            verified against recorded losing and non-losing frames.
+
+    Notes:
+        An edge strip that advances on most steps may encode a timer or step
+        budget. Include it when it distinguishes losing grids.
+    """
+    raise NotImplementedError(
+        "is_game_over(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action1(grid):
+    """Predict the grid after ACTION1.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION1 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action1(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action2(grid):
+    """Predict the grid after ACTION2.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION2 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action2(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action3(grid):
+    """Predict the grid after ACTION3.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION3 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action3(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action4(grid):
+    """Predict the grid after ACTION4.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION4 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action4(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action5(grid):
+    """Predict the grid after ACTION5.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION5 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action5(grid) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action6(grid, x, y):
+    """Predict the grid after ACTION6, the click, at one grid coordinate.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+        x (int): Zero-based clicked column.
+        y (int): Zero-based clicked row.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION6 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action6(grid, x, y) is not written yet."
+    )
+
+
+@primitive(status="defined")
+def world_model_action7(grid):
+    """Predict the grid after ACTION7.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+
+    Returns:
+        np.ndarray: Complete next grid, including timer or step-budget cells.
+
+    Raises:
+        NotImplementedError: Until ACTION7 has a game-specific rule verified
+            against every relevant recorded transition.
+    """
+    import numpy as np
+    raise NotImplementedError(
+        "world_model_action7(grid) is not written yet."
+    )
+
+
+@primitive(status="locked")
+def world_model(grid, action, x=None, y=None):
+    """Apply one action by id and classify the resulting state.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid.
+        action (int): Action id 1-7, as in a frame's ``action_input["id"]``;
+            ACTION6 is the click.
+        x (int | None): Click column. Required only for action 6.
+        y (int | None): Click row. Required only for action 6.
+
+    Returns:
+        dict: Dictionary with the complete predicted ``grid`` and a ``state``
+        of ``"WIN"`` (the level is completed), ``"GAME_OVER"``,
+        ``"NOT_FINISHED"``, or ``"UNKNOWN"`` when ``is_won`` or
+        ``is_game_over`` is not written yet and neither fired.
+
+    Raises:
+        ValueError: If the action is unknown, click coordinates are missing,
+            or coordinates are supplied for a non-click action.
+        NotImplementedError: If the selected action rule has not yet been
+            implemented.
+    """
+    action = int(action)
+    if action == 6:
+        if x is None or y is None:
+            raise ValueError("ACTION6 (click) needs both x and y")
+    elif x is not None or y is not None:
+        raise ValueError(f"x/y only apply to ACTION6, not to ACTION{action}")
+    if action == 1:
+        next_grid = world_model_action1(grid)
+    elif action == 2:
+        next_grid = world_model_action2(grid)
+    elif action == 3:
+        next_grid = world_model_action3(grid)
+    elif action == 4:
+        next_grid = world_model_action4(grid)
+    elif action == 5:
+        next_grid = world_model_action5(grid)
+    elif action == 6:
+        next_grid = world_model_action6(grid, x, y)
+    elif action == 7:
+        next_grid = world_model_action7(grid)
+    else:
+        raise ValueError(f"unknown action id {action!r}")
+    won = over = None
+    try:
+        won = bool(is_won(next_grid))
+    except NotImplementedError:
+        pass
+    try:
+        over = bool(is_game_over(next_grid))
+    except NotImplementedError:
+        pass
+    if won:
+        state = "WIN"
+    elif over:
+        state = "GAME_OVER"
+    elif won is None or over is None:
+        state = "UNKNOWN"
+    else:
+        state = "NOT_FINISHED"
+    return {"grid": next_grid, "state": state}
+
+
+@primitive(status="locked")
+def verify_world_model(frames):
+    """Check the current world model against every recorded transition.
+
+    Two independent checks run over the frames with a non-empty grid:
+
+    - Transitions: each recorded step is replayed with ``world_model`` from
+      its predecessor, and the predicted grid and state are compared with
+      the recorded frame.
+    - Predicates: ``is_won`` and ``is_game_over`` are evaluated on every
+      recorded grid itself, so they are checked even where the action rule
+      is missing or wrong. A frame counts as won when its
+      ``levels_completed`` exceeds the previous frame's or its state is
+      ``"WIN"``; as lost when its state is ``"GAME_OVER"``.
+
+    Args:
+        frames (list[dict]): Ordered frame observations. Each non-empty grid
+            after the first is compared with its predecessor using the later
+            frame's action and optional click coordinates.
+
+    Returns:
+        dict: Verification report containing:
+
+        - ``checked``, ``passed``, and ``failed`` transition counts.
+        - ``failures`` with each failing step's action, up to 20 wrong cells,
+          and an optional ``(predicted_state, actual_state)`` pair.
+        - ``predicate_failures`` with each frame where ``is_won`` or
+          ``is_game_over`` disagrees with the truth: ``step`` (index into
+          the non-empty frames), ``predicate``, ``predicted``, ``actual``.
+        - ``unknown`` mapping unimplemented action ids, and the names
+          ``"is_won"`` / ``"is_game_over"`` when those are unimplemented,
+          to their exception messages.
+        - ``uncertainty`` mapping offered action ids to smoothed estimated
+          error rates ``plan`` discounts rollouts by.
+
+    Notes:
+        Reset actions are ignored. A rule that raises ``NotImplementedError``
+        is reported as unknown rather than counted as a failed prediction.
+        A level-clearing frame is checked on its first sub-frame, the grid
+        on which the level was completed; its last sub-frame is already the
+        next level's start.
+    """
+    import numpy as np
+    actions = range(1, 8)
+    shown = [frame for frame in frames if frame.get("frame")]
+    checked, passed, failures, unknown = 0, 0, [], {}
+    counts = {action: [0, 0] for action in actions}  # checked, failed
+
+    def truth(previous, current):
+        levels = current.get("levels_completed") or 0
+        before = (previous.get("levels_completed") or 0) if previous is not None else levels
+        won = current.get("state") == "WIN" or levels > before
+        over = current.get("state") == "GAME_OVER"
+        return "WIN" if won else "GAME_OVER" if over else "NOT_FINISHED"
+
+    # Predicates, on the recorded grids themselves.
+    # A level-clearing frame carries several sub-frames and its last one is
+    # already the next level's start, so both checks below look at its first
+    # sub-frame, the grid on which the level was completed.
+    predicate_failures = []
+    for index, current in enumerate(shown):
+        previous = shown[index - 1] if index else None
+        actual = truth(previous, current)
+        grid = current["frame"][0 if actual == "WIN" else -1]
+        grid = np.asarray(grid, dtype=np.int64)
+        for name, predicate, positive in (
+            ("is_won", is_won, "WIN"),
+            ("is_game_over", is_game_over, "GAME_OVER"),
+        ):
+            if name in unknown:
+                continue
+            try:
+                predicted = bool(predicate(grid))
+            except NotImplementedError as exc:
+                unknown[name] = str(exc)
+                continue
+            if predicted != (actual == positive):
+                predicate_failures.append({
+                    "step": index,
+                    "predicate": name,
+                    "predicted": predicted,
+                    "actual": actual == positive,
+                })
+
+    # Transitions, replayed with the action rules.
+    for index, (previous, current) in enumerate(zip(shown, shown[1:])):
+        action_input = current.get("action_input") or {}
+        action = int(action_input.get("id") or 0)
+        if action not in counts:
+            continue
+        data = action_input.get("data") or {}
+        before = np.asarray(previous["frame"][-1], dtype=np.int64)
+        try:
+            predicted = world_model(before, action, data.get("x"), data.get("y"))
+        except NotImplementedError as exc:
+            unknown.setdefault(action, str(exc))
+            continue
+        checked += 1
+        counts[action][0] += 1
+        actual_state = truth(previous, current)
+        after = current["frame"][0 if actual_state == "WIN" else -1]
+        wrong = diff_grid(predicted["grid"], after)
+        wrong_state = None
+        if predicted["state"] != "UNKNOWN" and predicted["state"] != actual_state:
+            wrong_state = (predicted["state"], actual_state)
+        if not wrong and wrong_state is None:
+            passed += 1
+            continue
+        counts[action][1] += 1
+        failures.append({
+            "step": index,
+            "action": action,
+            "wrong_cells": wrong[:20],
+            "wrong_state": wrong_state,
+        })
+    prior = (checked - passed + 1) / (checked + 2)
+    offered = {a for frame in frames for a in (frame.get("available_actions") or []) if a in counts}
+    offered = offered or set(actions)
+    return {
+        "checked": checked,
+        "passed": passed,
+        "failed": checked - passed,
+        "failures": failures,
+        "predicate_failures": predicate_failures,
+        "unknown": unknown,
+        "uncertainty": {
+            action: 1.0 if action in unknown else (failed + 2 * prior) / (tested + 2)
+            for action, (tested, failed) in counts.items()
+            if action in offered
+        },
+    }
+
+
+@primitive(status="locked")
+def plan_click_targets(grid):
+    """List the ACTION6 click candidates ``plan`` expands from a grid.
+
+    Object centroids and corners first, then a thinned sample of every
+    non-background cell, then the centre, at most 128 points, in a
+    deterministic order.
+
+    Args:
+        grid (np.ndarray): Two-dimensional NumPy grid.
+
+    Returns:
+        list[tuple[int, int, int]]: ``(6, x, y)`` move tuples.
+    """
+    import numpy as np
+    h, w = grid.shape
+    values, counts = np.unique(grid, return_counts=True)
+    majority = int(values[np.argmax(counts)])
+    points = []
+    try:
+        objects = find_objects(grid, background=majority, connectivity=8)
+    except Exception:
+        objects = []
+    for obj in sorted(objects, key=lambda o: (o.get("color", 0), -o.get("size", 0))):
+        x0, y0, x1, y1 = obj["bbox"]
+        candidates = [
+            obj.get("centroid", obj.get("center", ((x0 + x1) / 2, (y0 + y1) / 2))),
+            ((x0 + x1) / 2, (y0 + y1) / 2),
+            (x0, y0), (x1, y0), (x0, y1), (x1, y1),
+        ]
+        for x, y in candidates:
+            point = (int(round(x)), int(round(y)))
+            if 0 <= point[0] < w and 0 <= point[1] < h and point not in points:
+                points.append(point)
+    fallback = [(int(x), int(y)) for y, x in np.argwhere(grid != majority)]
+    if len(fallback) > 63:
+        fallback = fallback[::max(1, len(fallback) // 63)][:63]
+    for point in [*fallback, (w // 2, h // 2)]:
+        if point not in points:
+            points.append(point)
+    return [(6, x, y) for x, y in points[:128]]
+
+
+@primitive(status="locked")
+def plan_probe(grid, available):
+    """Build the fallback one-action plan for an exhausted search.
+
+    Args:
+        grid (np.ndarray): Grid the probe is played from.
+        available (list[int]): Offered action ids, in order.
+
+    Returns:
+        dict: ``{"actions": [...]}`` holding the first offered action (a
+            centre click for ACTION6), or no actions when none is offered.
+    """
+    if not available:
+        return {"actions": []}
+    action = available[0]
+    data = {"x": int(grid.shape[1] // 2), "y": int(grid.shape[0] // 2)} if action == 6 else {}
+    return {"actions": [{"id": action, "data": data}]}
+
+
+@primitive(status="locked")
+def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60):
+    """Find the shortest action sequence the world model predicts to win.
+
+    Deterministic graph search, no heuristics. The states reachable from
+    ``latest_frame`` are expanded breadth first: every offered action id is
+    applied with ``world_model``, and identical predicted grids become one
+    node.
+    ``"GAME_OVER"`` states are kept as dead ends and never expanded. The
+    explored graph is then solved with ``scipy.sparse.csgraph.dijkstra``:
+    an edge costs ``1`` plus the per-action error rate measured by
+    ``verify_world_model``, so among equally short plans the one that relies
+    on better-verified actions is preferred.
+
+    Target, in order: the cheapest predicted ``"WIN"`` state; otherwise the
+    cheapest reachable state whose grid was never observed in ``frames``,
+    i.e. the shortest probe that yields new evidence. The result only
+    depends on ``frames`` and the world model: same inputs, same plan.
+
+    Expansion stops at ``horizon`` depth, after ``max_expansions`` rollouts,
+    after ``time_budget`` seconds of wall clock, or once the depth holding the
+    first predicted win is fully expanded, whichever comes first.
+
+    Args:
+        frames (list[dict]): Complete observed frame history, oldest first.
+        latest_frame (dict): Frame observation to plan from.
+        time_budget (float, optional): Wall-clock seconds allowed for the
+            expansion. Defaults to 20.0.
+        max_expansions (int, optional): Maximum number of world-model
+            rollouts. Defaults to 4000.
+        horizon (int, optional): Maximum plan length. Defaults to 60.
+
+    Returns:
+        dict: An action plan ``{"actions": [...]}``. Each action has the
+            shape of a frame's ``action_input``: ``id`` (1-7) and ``data``
+            (``x``/``y`` for ACTION6, else empty). Contains one unverified
+            action when nothing reachable improves on the start, and no
+            actions when none is offered.
+    """
+    import time
+    from collections import deque
+    import numpy as np
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    deadline = time.monotonic() + float(time_budget)
+    grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
+    available = [a for a in (latest_frame.get("available_actions") or range(1, 8)) if 1 <= a <= 7]
+    simple = [(a, None, None) for a in available if a != 6]
+    seen = {
+        np.asarray(f["frame"][-1], dtype=np.int64).tobytes()
+        for f in frames if f.get("frame")
+    }
+    uncertainty = verify_world_model(frames)["uncertainty"]
+
+    # -- expand: breadth-first over state keys ---------------------------------
+    grids = [grid]
+    states = ["NOT_FINISHED"]
+    depth = [0]
+    keys = {grid.tobytes(): 0}
+    edges = {}          # (u, v) -> (cost, action, x, y); cheapest edge per pair
+    win_nodes = []
+    win_depth = None
+    expansions = 0
+    exhausted = False
+    frontier = deque([0])
+    while frontier and not exhausted:
+        u = frontier.popleft()
+        d = depth[u]
+        if win_depth is not None and d >= win_depth:
+            break
+        if d >= horizon:
+            continue
+        g = grids[u]
+        moves = list(simple)
+        if 6 in available:
+            moves.extend(plan_click_targets(g))
+        for action, x, y in moves:
+            if expansions >= max_expansions or time.monotonic() >= deadline:
+                exhausted = True
+                break
+            expansions += 1
+            try:
+                predicted = world_model(g, action, x, y)
+            except NotImplementedError:
+                continue
+            after = np.asarray(predicted["grid"], dtype=np.int64)
+            state = predicted["state"]
+            k = after.tobytes()
+            v = keys.get(k)
+            if v is None:
+                v = len(grids)
+                keys[k] = v
+                grids.append(after)
+                states.append(state)
+                depth.append(d + 1)
+                if state == "WIN":
+                    win_nodes.append(v)
+                    if win_depth is None:
+                        win_depth = d + 1
+                elif state != "GAME_OVER":
+                    frontier.append(v)
+            if v == u:
+                continue  # no-op action: nothing to travel along
+            cost = 1.0 + float(uncertainty.get(action, 0.5))
+            if (u, v) not in edges or cost < edges[(u, v)][0]:
+                edges[(u, v)] = (cost, action, x, y)
+
+    if not edges:
+        return plan_probe(grid, available)
+
+    # -- solve: cheapest path from the start to the chosen target --------------
+    n = len(grids)
+    rows, cols, costs = zip(*[(u, v, c) for (u, v), (c, _, _, _) in edges.items()])
+    graph = csr_matrix((costs, (rows, cols)), shape=(n, n))
+    dist, pred = dijkstra(graph, directed=True, indices=0, return_predecessors=True)
+    reachable = [v for v in range(1, n) if np.isfinite(dist[v])]
+
+    target = None
+    if win_nodes:
+        target = min(win_nodes, key=lambda v: (dist[v], v))
+    elif reachable:
+        novel = [
+            v for v in reachable
+            if states[v] != "GAME_OVER" and grids[v].tobytes() not in seen
+        ]
+        if novel:
+            target = min(novel, key=lambda v: (dist[v], v))
+    if target is None:
+        return plan_probe(grid, available)
+
+    path = []
+    v = int(target)
+    while v != 0:
+        u = int(pred[v])
+        _, action, x, y = edges[(u, v)]
+        data = {"x": int(x), "y": int(y)} if action == 6 else {}
+        path.append({"id": int(action), "data": data})
+        v = u
+    path.reverse()
+    return {"actions": path}
+
+################################################################################
+## Compositional Language Model
+################################################################################
+
+def build_native_tools(primitive_library, sandbox=None, memory_path=None):
+    """Builds CLM native tools for library lookup and memory access.
+
+    ``search_primitives`` and ``read_primitives`` let the LM inspect the
+    primitive library before writing code. ``read_memory`` and ``update_memory``
+    expose ``/MEMORY.md`` when a sandbox is available. Primitive writes are not
+    native tools; top-level definitions are stored as a side effect of
+    ``run_python_code``.
+
+    Args:
+        primitive_library (DependencyGraph): Primitive graph inspected by the
+            native tools.
+        sandbox (object | None): Sandbox exposing file operations for memory
+            tools. When omitted, memory tools are not added.
+        memory_path (Path | None): Host-side path to ``MEMORY.md``. When
+            provided, memory writes are mirrored there for inspection and
+            reuse by future agent processes.
+
+    Returns:
+        list[synalinks.Tool]: Native tools for the CLM.
+    """
+
+    async def search_primitives(pattern: str, limit: int):
+        """Searches the primitive library by name and docstring.
+
+        Call this before writing code so existing primitives can be reused.
+        Results contain names and docstrings only; call ``read_primitives`` to
+        inspect source before depending on a result.
+
+        Args:
+            pattern (str): Case-insensitive regular expression matched against
+                primitive names and docstrings. Pass an empty string to list
+                everything.
+            limit (int): Maximum number of primitives to return.
+
+        Returns:
+            dict: Search results, result count, and a short log message.
+        """
+        try:
+            records = await primitive_library.search_primitives(
+                pattern=pattern, limit=limit
+            )
+        except ValueError as exc:
+            return {"primitives": [], "count": 0, "log": str(exc)}
+        return {
+            "primitives": records,
+            "count": len(records),
+            "log": f"{len(records)} primitive(s) returned.",
+        }
+
+    async def read_primitives(names: list[str]):
+        """Reads primitive source as one dependency-ordered Python program.
+
+        Args:
+            names (list[str]): Primitive names to read. Pass an empty list to
+                read the whole library.
+
+        Returns:
+            dict: The assembled program under ``"program"``, the included
+            primitive names by status under ``"verified"`` and ``"locked"``,
+            and requested names the library lacks under ``"unknown"``.
+        """
+        return await primitive_library.read_primitives(names)
+
+    async def read_memory():
+        """Reads the game briefing file.
+
+        Returns:
+            dict[str, str]: Dictionary containing ``/MEMORY.md`` text under
+            ``"content"``.
+        """
+        if memory_path is not None and Path(memory_path).exists():
+            return {"content": Path(memory_path).read_text(encoding="utf-8")}
+        result = await sandbox.read_file(f"/{MEMORY_FILE}")
+        content = result.get("content", "") if isinstance(result, dict) else str(result)
+        return {"content": content}
+
+    async def update_memory(content: str, old: Optional[str] = None):
+        """Updates the game briefing file.
+
+        Args:
+            content (str): Replacement contents for ``/MEMORY.md`` when
+                ``old`` is omitted, or replacement text for the matched
+                substring when ``old`` is provided.
+            old (str | None): Optional exact substring to replace. When set,
+                it must appear exactly once in the current memory.
+
+        Returns:
+            dict[str, int | str]: Number of characters written under
+            ``"written"`` and update mode under ``"mode"``. Returns an
+            ``"error"`` string when ``old`` is absent or ambiguous.
+        """
+        current = ""
+        if memory_path is not None and Path(memory_path).exists():
+            current = Path(memory_path).read_text(encoding="utf-8")
+        elif sandbox is not None:
+            result = await sandbox.read_file(f"/{MEMORY_FILE}")
+            current = result.get("content", "") if isinstance(result, dict) else str(result)
+        if old is None:
+            updated = content
+            mode = "replace"
+        else:
+            count = current.count(old)
+            if count != 1:
+                LOG.info("memory edit refused: old matched %d time(s)", count)
+                return {"error": f"old string matched {count} time(s), expected 1"}
+            updated = current.replace(old, content, 1)
+            mode = "edit"
+        await sandbox.write_file(f"/{MEMORY_FILE}", updated)
+        if memory_path is not None:
+            Path(memory_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(memory_path).write_text(updated, encoding="utf-8")
+        LOG.info("memory %s: %d chars (was %d)", mode, len(updated), len(current))
+        return {"written": len(updated), "mode": mode}
+
+    tools = [synalinks.Tool(search_primitives), synalinks.Tool(read_primitives)]
+    if sandbox is not None:
+        tools += [synalinks.Tool(read_memory), synalinks.Tool(update_memory)]
+    return tools
+
+@synalinks.saving.register_synalinks_serializable(package="clm")
+class CompositionalLanguageModel(synalinks.RLM):
+    """RLM variant whose Python tool grows and verifies a primitive library.
+
+    Every top-level function definition in a successful ``run_python_code``
+    snippet is offered to ``primitive_library``. Accepted definitions are stored
+    as primitives and wired with dependency edges. Refused definitions are
+    reported under ``library.not_stored``. After an error-free snippet, called
+    primitives and their dependencies are promoted from ``defined`` to
+    ``verified``.
+
+    All inherited RLM constructor arguments keep their Synalinks meanings and
+    defaults. This subclass prepends library inspection tools to
+    ``native_tools`` and adds ``primitive_library`` and ``memory_path``.
+
+    Args:
+        primitive_library (DependencyGraph | None): Library grown and verified
+            by executed snippets. Defaults to a new ``DependencyGraph`` using
+            ``DEFAULT_GRAPH_URI``.
+        memory_path (Path | str | None): Host-side ``MEMORY.md`` path mirrored
+            by memory tools for inspection and future runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        schema=None,
+        data_model=None,
+        language_model=None,
+        sub_language_model=None,
+        prompt_template=None,
+        examples=None,
+        instructions=None,
+        final_instructions=None,
+        temperature=None,
+        max_tokens=None,
+        top_p=None,
+        top_k=None,
+        use_inputs_schema=False,
+        use_outputs_schema=False,
+        reasoning_effort=None,
+        use_chain_of_thought=False,
+        tools=None,
+        sandbox_tools=None,
+        native_tools=None,
+        autonomous=True,
+        return_inputs_with_trajectory=True,
+        max_iterations=20,
+        streaming=False,
+        timeout=60,
+        recursive=True,
+        max_llm_calls=50,
+        max_output_chars=10_000,
+        workdir=None,
+        skills=None,
+        sandbox=None,
+        sandbox_type=None,
+        max_subagent_depth=0,
+        _subagent_depth=0,
+        name=None,
+        description=None,
+        # What this subclass adds.
+        primitive_library=None,
+        memory_path=None,
+    ):
+        """Initialize the compositional language model.
+
+        Args:
+            schema (object | None): Optional inherited RLM schema argument.
+            data_model (type | None): Output data model for the RLM.
+            language_model (object | None): Primary language model.
+            sub_language_model (object | None): Optional recursive sub-model.
+            prompt_template (str | None): Prompt template passed to the RLM.
+            examples (object | None): Few-shot examples passed to the RLM.
+            instructions (str | None): Main RLM instructions.
+            final_instructions (str | None): Final-answer instructions.
+            temperature (float | None): Sampling temperature.
+            max_tokens (int | None): Maximum output tokens.
+            top_p (float | None): Nucleus sampling parameter.
+            top_k (int | None): Top-k sampling parameter.
+            use_inputs_schema (bool): Whether to expose input schema.
+            use_outputs_schema (bool): Whether to expose output schema.
+            reasoning_effort (str | None): Provider reasoning-effort setting.
+            use_chain_of_thought (bool): Whether to use chain-of-thought mode.
+            tools (list | None): Sandbox tools passed to the RLM.
+            sandbox_tools (list | None): Additional sandbox tools.
+            native_tools (list | None): Additional native tools.
+            autonomous (bool): Whether the RLM runs autonomously.
+            return_inputs_with_trajectory (bool): Whether outputs include the
+                tool-call trajectory.
+            max_iterations (int): Maximum RLM loop iterations.
+            streaming (bool): Whether streaming is enabled.
+            timeout (int | float): Sandbox/tool timeout.
+            recursive (bool): Whether recursive querying is enabled.
+            max_llm_calls (int): Maximum language-model calls.
+            max_output_chars (int): Maximum sandbox stdout characters returned.
+            workdir (str | None): Sandbox working directory.
+            skills (list | None): RLM skills.
+            sandbox (object | None): Persistent sandbox instance.
+            sandbox_type (str | None): Sandbox backend type.
+            max_subagent_depth (int): Maximum subagent nesting depth.
+            _subagent_depth (int): Current subagent nesting depth.
+            name (str | None): Module name.
+            description (str | None): Module description.
+            primitive_library (DependencyGraph | None): Primitive library to
+                grow and verify.
+            memory_path (Path | str | None): Host-side memory file path.
+        """
+        self.primitive_library = primitive_library or DependencyGraph()
+        self.memory_path = Path(memory_path) if memory_path is not None else None
+        # `search_primitives` and `read_primitives` are what the LM consults
+        # to decide what to write next, so they are native tool calls rather
+        # than functions inside the sandbox. Ahead of the caller's own.
+        native_tools = [
+            *build_native_tools(
+                self.primitive_library,
+                sandbox,
+                memory_path=self.memory_path,
+            ),
+            *(native_tools or []),
+        ]
+        super().__init__(
+            schema=schema,
+            data_model=data_model,
+            language_model=language_model,
+            sub_language_model=sub_language_model,
+            prompt_template=prompt_template,
+            examples=examples,
+            instructions=instructions,
+            final_instructions=final_instructions,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            top_p=top_p,
+            top_k=top_k,
+            use_inputs_schema=use_inputs_schema,
+            use_outputs_schema=use_outputs_schema,
+            reasoning_effort=reasoning_effort,
+            use_chain_of_thought=use_chain_of_thought,
+            tools=tools,
+            sandbox_tools=sandbox_tools,
+            native_tools=native_tools,
+            autonomous=autonomous,
+            return_inputs_with_trajectory=return_inputs_with_trajectory,
+            max_iterations=max_iterations,
+            streaming=streaming,
+            timeout=timeout,
+            recursive=recursive,
+            max_llm_calls=max_llm_calls,
+            max_output_chars=max_output_chars,
+            workdir=workdir,
+            skills=skills,
+            sandbox=sandbox,
+            sandbox_type=sandbox_type,
+            max_subagent_depth=max_subagent_depth,
+            _subagent_depth=_subagent_depth,
+            name=name,
+            description=description,
+        )
+
+    def _build_run_python_code_tool(self, sandbox):
+        """Build the sandbox execution tool that also updates primitives.
+
+        Args:
+            sandbox (object): Persistent sandbox exposing ``run_python_code``.
+
+        Returns:
+            synalinks.Tool: Tool named ``run_python_code``.
+        """
+        primitive_library = self.primitive_library
+        # The LM may emit several tool calls in one turn and synalinks runs
+        # them concurrently. The sandbox persists its namespace in a single
+        # state file with no locking, so two concurrent snippets can clobber
+        # or wipe it. Serialize every snippet (and its library update).
+        sandbox_lock = asyncio.Lock()
+
+        snippet_count = [0]
+
+        async def run_python_code(code: str) -> dict:
+            """Executes a persistent sandbox snippet and updates the library.
+
+            Snippets are serialized through a mutex so concurrent tool calls
+            never race on the sandbox state file.
+
+            Args:
+                code (str): Python source to execute in the persistent sandbox.
+
+            Returns:
+                dict: Sandbox observation, with stored, refused, or verified
+                primitives under ``"library"`` when applicable.
+            """
+            async with sandbox_lock:
+                snippet_count[0] += 1
+                started = time.monotonic()
+                observation = await _run_python_code_unlocked(code)
+                library = observation.get("library") or {}
+                note = ""
+                if observation.get("error"):
+                    note = " error=" + str(observation["error"]).strip().splitlines()[-1][:120]
+                for key in ("stored", "verified", "not_stored"):
+                    if library.get(key):
+                        names = library[key]
+                        names = list(names) if not isinstance(names, dict) else list(names)
+                        note += f" {key}={','.join(map(str, names))}"
+                LOG.info(
+                    "snippet #%d %.1fs lines=%d stdout=%dch%s",
+                    snippet_count[0], time.monotonic() - started,
+                    code.count("\n") + 1, len(observation.get("stdout") or ""), note,
+                )
+                return observation
+
+        async def _run_python_code_unlocked(code: str) -> dict:
+            """Executes a persistent sandbox snippet and updates the library.
+
+            Args:
+                code (str): Python source to execute in the persistent sandbox.
+
+            Returns:
+                dict: Sandbox observation, with stored, refused, or verified
+                primitives under ``"library"`` when applicable.
+            """
+            result = await sandbox.run_python_code(code)
+            stdout = (result.get("stdout") or "").rstrip()
+            if self.max_output_chars is not None and len(stdout) > self.max_output_chars:
+                omitted = len(stdout) - self.max_output_chars
+                stdout = stdout[:self.max_output_chars] + (
+                    f"\n… (truncated, {omitted} chars omitted)"
+                )
+            observation = {"stdout": stdout}
+            stderr = (result.get("stderr") or "").rstrip()
+            if stderr:
+                observation["stderr"] = stderr
+            if result.get("error"):
+                observation["error"] = result["error"]
+            if "error" in observation:
+                observation["library"] = {"error": observation["error"]}
+                return observation
+
+            library = {}
+            persisted = await primitive_library.update_primitives(code)
+            if not persisted["ok"]:
+                library["error"] = persisted["error"]
+            else:
+                if persisted["stored"]:
+                    library["stored"] = persisted["stored"]
+                if persisted["refused"]:
+                    library["not_stored"] = persisted["refused"]
+                    # The snippet already ran, so a refused redefinition of a
+                    # locked primitive has shadowed it in the REPL. Put the
+                    # library's version back.
+                    locked = [
+                        name for name, reason in persisted["refused"].items()
+                        if reason.startswith("locked")
+                    ]
+                    if locked:
+                        await sandbox.run((await primitive_library.read_primitives(locked))["program"])
+            if "error" not in observation:
+                touched = await primitive_library.verify_snippet(code)
+                if touched["promoted"]:
+                    library["verified"] = touched["promoted"]
+            if library:
+                observation["library"] = library
+            return observation
+
+        return synalinks.Tool(run_python_code, name="run_python_code")
+
 
 class MyAgent(Agent):
-    """Picks legal actions uniformly at random. Replace with your strategy."""
+    """ARC-AGI-3 agent that asks the CLM for plans and plays them."""
 
     # Upper bound on actions per game; the framework also enforces global limits.
     MAX_ACTIONS = 80
@@ -42,6 +2381,73 @@ class MyAgent(Agent):
         # different games explore independently.
         seed = int(time.time() * 1_000_000) + hash(self.game_id) % 1_000_000
         random.seed(seed)
+        model = os.getenv("HOSTED_VLLM_MODEL", "hosted_vllm/Qwen/Qwen3-8B")
+        api_base = os.getenv("HOSTED_VLLM_API_BASE", "http://localhost:8000/v1")
+        LOG.info("init game=%s model=%s max_actions=%d", self.game_id, model, self.MAX_ACTIONS)
+        self.language_model = synalinks.LanguageModel(model=model, api_base=api_base)
+        self.sub_language_model = synalinks.LanguageModel(
+            model=model,
+            api_base=api_base,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        self.plan: List[dict] = []
+        self.last_frame = None
+        self.levels = 0
+        self.actions_at: dict[int, tuple[int, dict]] = {}
+        self.loop = asyncio.new_event_loop()
+
+        async def build():
+            # Notebook/runtime state is intentionally ephemeral: Ladybug and
+            # Mirage both run in-memory here, with no per-game files.
+            self.primitive_library = DependencyGraph(
+                graph_uri=DEFAULT_GRAPH_URI, wipe_on_start=True
+            )
+            seeded = await self.primitive_library.seed_library()
+            if not seeded["ok"]:
+                warnings.warn(f"library not seeded: {seeded['error']}")
+            await self.primitive_library.delete_primitives(
+                ["plan_move_candidates", "plan_score_value"], force=True
+            )
+            self.sandbox = synalinks.MirageSandbox(timeout=TIMEOUT)
+            await self.sandbox.write_file(f"/{MEMORY_FILE}", MEMORY_TEMPLATE)
+            source = (await self.primitive_library.read_primitives([]))["program"]
+            if source:
+                loaded = await self.sandbox.run(source)
+                if loaded.error:
+                    warnings.warn(f"library not preloaded: {loaded.error}")
+            instructions = (
+                INSTRUCTIONS_TEMPLATE
+                .replace("{max_iterations}", str(MAX_ITERATIONS))
+                .replace("{max_llm_calls}", str(MAX_LLM_CALLS))
+            )
+            inputs = synalinks.Input(data_model=GameFrames)
+            outputs = await CompositionalLanguageModel(
+                primitive_library=self.primitive_library,
+                memory_path=None,
+                data_model=ActionPlan,
+                language_model=self.language_model,
+                sub_language_model=self.sub_language_model,
+                instructions=instructions,
+                final_instructions=FINAL_INSTRUCTIONS,
+                sandbox=self.sandbox,
+                max_iterations=MAX_ITERATIONS,
+                timeout=TIMEOUT,
+                recursive=True,
+                max_llm_calls=MAX_LLM_CALLS,
+                return_inputs_with_trajectory=False,
+                reasoning_effort="medium",
+            )(inputs)
+            return synalinks.Program(
+                inputs=inputs,
+                outputs=outputs,
+                name="world_model_investigator",
+                description="Investigate the frames, update the world model, and return the action plan.",
+            )
+
+        started = time.monotonic()
+        self.investigator = self.loop.run_until_complete(build())
+        self.investigations = 0
+        LOG.info("ready in %.1fs", time.monotonic() - started)
 
     @property
     def name(self) -> str:
@@ -55,33 +2461,107 @@ class MyAgent(Agent):
         self, frames: list[FrameData], latest_frame: FrameData
     ) -> GameAction:
         # First call or after a death → reset the level.
+        step = len(frames)
+        state = getattr(latest_frame.state, "name", latest_frame.state)
         if latest_frame.state in (GameState.NOT_PLAYED, GameState.GAME_OVER):
-            return GameAction.RESET
+            LOG.info("step=%d state=%s levels=%d -> RESET", step, state, latest_frame.levels_completed)
+            self.plan.clear()
+            self.last_frame = None
+            action = GameAction.RESET
+            action.reasoning = "reset: starting the level"
+            self.actions_at[len(frames)] = (int(action.value), {})
+            return action
 
-        # ── Per-game strategy fork ───────────────────────────────────────────
-        # By default every game uses the same uniformly-random strategy in the
-        # `else` branch below. This `if` shows ONE example of giving a single
-        # game its own heuristic: on LS20 we bias the random pick so ACTION4
-        # is twice as likely as any other action. Add more `elif` branches to
-        # specialize other games.
-        #
-        # `self.game_id` is set by the framework. It may be the short id
-        # ("ls20") or include a version suffix ("ls20-9607627b"), so we
-        # compare on the prefix to be safe.
-        candidate_actions = [a for a in GameAction if a is not GameAction.RESET]
-        if self.game_id.split("-")[0] == "ls20":
-            weights = [2 if a is GameAction.ACTION4 else 1 for a in candidate_actions]
-            action = random.choices(candidate_actions, weights=weights, k=1)[0]
-        else:
-            action = random.choice(candidate_actions)
-        # ────────────────────────────────────────────────────────────────────
+        # Discard stale plans when a level advances or the last action did not
+        # change the frame.
+        if latest_frame.frame and latest_frame.levels_completed != self.levels:
+            LOG.info("LEVEL step=%d levels %d -> %d (plan had %d left)",
+                     step, self.levels, latest_frame.levels_completed, len(self.plan))
+            self.plan.clear()
+        elif self.plan and latest_frame.frame == self.last_frame:
+            LOG.info("step=%d frame unchanged by last action, dropping %d planned", step, len(self.plan))
+            self.plan.clear()
+        self.last_frame = latest_frame.frame
+        self.levels = latest_frame.levels_completed
 
-        if action.is_complex():
-            # ACTION6 takes (x, y) coordinates on a 64×64 grid.
-            action.set_data(
-                {"x": random.randint(0, 63), "y": random.randint(0, 63)}
-            )
-            action.reasoning = {"why": "random complex action"}
+        if not self.plan:
+            async def investigate():
+                result = await self.investigator(GameFrames(
+                    frames=[
+                        frame.model_copy(update={"action_input": ActionInput(
+                            id=GameAction.RESET if action == 0 else GameAction[f"ACTION{action}"],
+                            data=dict(data or {}),
+                        )})
+                        for i, frame in enumerate(frames)
+                        for action, data in [self.actions_at.get(i, (0, {}))]
+                    ],
+                    latest_frame=latest_frame.model_copy(update={"action_input": ActionInput(
+                        id=(
+                            GameAction.RESET
+                            if self.actions_at.get(len(frames) - 1, (0, {}))[0] == 0
+                            else GameAction[f"ACTION{self.actions_at.get(len(frames) - 1, (0, {}))[0]}"]
+                        ),
+                        data=dict(self.actions_at.get(len(frames) - 1, (0, {}))[1] or {}),
+                    )}),
+                    available_actions=[
+                        action for action in ACTIONS
+                        if not latest_frame.available_actions
+                        or action in latest_frame.available_actions
+                    ],
+                ))
+                payload = result.get_json() if result is not None and hasattr(result, "get_json") else (
+                    dict(result) if result is not None else {}
+                )
+                moves = []
+                for planned in payload.get("actions") or []:
+                    try:
+                        action_id = int(planned["id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if action_id not in ACTIONS or (
+                        latest_frame.available_actions
+                        and action_id not in latest_frame.available_actions
+                    ):
+                        continue
+                    moves.append({"id": action_id, "data": dict(planned.get("data") or {})})
+                return moves
+
+            self.investigations += 1
+            LOG.info("investigate #%d start step=%d frames=%d subframes=%d state=%s levels=%d available=%s",
+                     self.investigations, step, len(frames), len(latest_frame.frame or []),
+                     state, latest_frame.levels_completed, latest_frame.available_actions)
+            started = time.monotonic()
+            try:
+                self.plan = self.loop.run_until_complete(investigate())
+            except Exception as exc:
+                LOG.info("investigate #%d FAILED after %.0fs: %s: %s",
+                         self.investigations, time.monotonic() - started, type(exc).__name__, exc)
+                raise
+            LOG.info("investigate #%d done %.0fs plan=%s", self.investigations, time.monotonic() - started,
+                     [f"{m['id']}" + (f"@{m['data'].get('x')},{m['data'].get('y')}" if m.get("data") else "")
+                      for m in self.plan])
+
+        if not self.plan:
+            action = GameAction.RESET
+            action.reasoning = "CLM returned no legal move"
+            LOG.info("step=%d no legal move -> RESET", step)
         else:
-            action.reasoning = f"random simple action: {action.value}"
+            move = self.plan.pop(0)
+            action = GameAction.from_id(int(move["id"]))
+            if action.is_complex():
+                data = move.get("data") or {}
+                action.set_data({
+                    "x": min(63, max(0, int(data.get("x", 0)))),
+                    "y": min(63, max(0, int(data.get("y", 0)))),
+                })
+
+        data = action.action_data.model_dump() if action.is_complex() else {}
+        self.actions_at[len(frames)] = (
+            int(action.value),
+            dict(filter(lambda item: item[0] in ("x", "y"), data.items())),
+        )
+        LOG.info("step=%d play %s%s plan_left=%d state=%s levels=%d",
+                 step, action.name,
+                 f"@{data.get('x')},{data.get('y')}" if data else "",
+                 len(self.plan), state, latest_frame.levels_completed)
         return action

@@ -28,7 +28,7 @@ from textwrap import dedent
 #   "rtx6000"  — Nvidia RTX 6000 (g4-standard-48). ARC-AGI-3 exclusive,
 #                burns GPU quota faster — use only when you're confident.
 # ─────────────────────────────────────────────────────────────────────────────
-ACCELERATOR = "t4"
+ACCELERATOR = "rtx6000"
 
 # Internal mapping; don't edit unless Kaggle adds new options.
 _ACCELERATORS = {
@@ -64,9 +64,18 @@ def build() -> dict:
     agent_body = AGENT_SRC.read_text()
 
     install_cell = code_cell(
-        "!pip install --no-index --find-links \\\n"
-        "    /kaggle/input/competitions/arc-prize-2026-arc-agi-3/arc_agi_3_wheels \\\n"
-        "    arc-agi python-dotenv"
+        # Kaggle notebooks run offline: every package must come from an
+        # attached input. arc-agi ships with the competition; synalinks and
+        # vLLM (+ dependency closures) come from our own datasets (make wheels
+        # / make wheels-vllm, then make push-wheels*; attached via
+        # dataset_sources in kernel-metadata.json). Kaggle mounts datasets at
+        # /kaggle/input/<slug> or /kaggle/input/datasets/<owner>/<slug>
+        # depending on the notebook's input mix, so find wheel dirs by glob.
+        "import glob, os\n"
+        "links = sorted({os.path.dirname(w) for w in glob.glob('/kaggle/input/**/*.whl', recursive=True)})\n"
+        "print('wheel dirs:', links)\n"
+        "!pip install --no-index {' '.join('--find-links ' + l for l in links)} \\\n"
+        "    arc-agi python-dotenv synalinks vllm==0.19.1"
     )
 
     # We write the agent to /tmp/ (not /kaggle/working/) so it does NOT appear
@@ -75,6 +84,71 @@ def build() -> dict:
     # and an unlucky default selection rejects the submission.
     write_agent_cell = code_cell(
         "%%writefile /tmp/my_agent.py\n" + agent_body
+    )
+
+    # Launch vLLM in the background and point the agent at it. Runs in the
+    # competition rerun and in interactive sessions; skipped on plain commit
+    # ("Save & Run All") so the commit doesn't burn 10 min of GPU quota loading
+    # weights it never uses.
+    serve_cell = code_cell(
+        dedent(
+            """\
+            import glob, os, subprocess, time, urllib.request
+
+            RUN_TYPE = os.getenv('KAGGLE_KERNEL_RUN_TYPE', '')
+            WANT_VLLM = bool(os.getenv('KAGGLE_IS_COMPETITION_RERUN')) or RUN_TYPE == 'Interactive'
+
+            # Kaggle mounts attached models under /kaggle/input/models/<owner>/<model>/...
+            cfgs = sorted(glob.glob('/kaggle/input/models/**/config.json', recursive=True))
+            MODEL_DIR = os.path.dirname(cfgs[0]) if cfgs else None
+            SERVED_NAME = 'Qwen/Qwen3.8-27B'
+            os.environ['HOSTED_VLLM_MODEL'] = 'hosted_vllm/' + SERVED_NAME
+            os.environ['HOSTED_VLLM_API_BASE'] = 'http://localhost:8000/v1'
+            os.environ['HOSTED_VLLM_API_KEY'] = 'local'
+
+            if WANT_VLLM and MODEL_DIR:
+                print('Serving', MODEL_DIR)
+                # Flags follow the official recipe (recipes.vllm.ai/Qwen/Qwen3.8-27B):
+                # FP8 checkpoint + fp8 KV cache, the model's native MTP draft head
+                # for speculative decoding, qwen3 reasoning parser (mandatory: the
+                # chat template opens every turn with <think>), qwen3_coder tool
+                # parser. Single-stream agent => small max-num-seqs, prefix caching
+                # so the long system prompt + frame history is not re-prefilled.
+                cmd = ['python', '-m', 'vllm.entrypoints.openai.api_server',
+                    '--model', MODEL_DIR,
+                    '--served-model-name', SERVED_NAME,
+                    '--port', '8000',
+                    '--tensor-parallel-size', '1',
+                    '--kv-cache-dtype', 'fp8',
+                    '--gpu-memory-utilization', '0.90',
+                    '--max-model-len', '65536',
+                    '--max-num-seqs', '8',
+                    '--enable-prefix-caching',
+                    '--reasoning-parser', 'qwen3',
+                    '--enable-auto-tool-choice', '--tool-call-parser', 'qwen3_coder',
+                    '--speculative-config', '{"method": "mtp", "num_speculative_tokens": 3}',
+                    '--limit-mm-per-prompt', '{"image": 0, "video": 0}',
+                ]
+                log = open('/kaggle/working/vllm.log', 'w')
+                proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+                t0 = time.time()
+                while time.time() - t0 < 1200:
+                    if proc.poll() is not None:
+                        print(open('/kaggle/working/vllm.log').read()[-4000:])
+                        raise SystemExit('vLLM exited with code %s' % proc.returncode)
+                    try:
+                        urllib.request.urlopen('http://localhost:8000/health', timeout=2)
+                        print('vLLM ready in %.0fs' % (time.time() - t0)); break
+                    except Exception:
+                        time.sleep(5)
+                else:
+                    raise SystemExit('vLLM did not become ready in 20 min; see /kaggle/working/vllm.log')
+            elif WANT_VLLM:
+                print('No model attached under /kaggle/input/models — add the Qwen model as an Input.')
+            else:
+                print('Commit mode: skipping vLLM launch.')
+            """
+        )
     )
 
     run_cell_source = dedent(
@@ -190,6 +264,7 @@ def build() -> dict:
             ),
             install_cell,
             write_agent_cell,
+            serve_cell,
             run_cell,
             dummy_submission_cell,
         ],
