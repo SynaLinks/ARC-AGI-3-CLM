@@ -103,7 +103,6 @@ BUILTINS = set(dir(builtins))
 
 MAX_ITERATIONS = 15
 TIMEOUT = 120
-MAX_LLM_CALLS = 5
 MEMORY_FILE = "MEMORY.md"
 ACTIONS = [1, 2, 3, 4, 5, 6, 7]
 
@@ -257,57 +256,12 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
-- llm_query, llm_query_batched: ask a sub-LM, see below
 - submit: hand in the action plan and end the run
 
 Every top-level function you define in a snippet using `run_python_code` becomes a primitive too.
 Give each one a Google-style docstring (summary line, `Args:`, `Returns:`):
 `search_primitives` matches on it, so an undocumented primitive is lost to
 your next run.
-
-### Sub-LM helpers
-
-Two recursive helpers are defined inside the sandbox and are only callable
-from `run_python_code` snippets:
-
-- `llm_query(prompt)` sends one prompt to a sub-LM and returns
-  `{{"result": <text>}}`.
-- `llm_query_batched(prompts)` sends a list of prompts concurrently and
-  returns `{{"result": [<text-or-error>, ...]}}` in input order. A failed
-  prompt comes back as a string starting with `[error]`; skip those entries.
-  Prefer it to a Python loop of `llm_query` calls.
-
-You have a hard budget of {{max_llm_calls}} sub-LM calls per run, shared by
-both helpers. When it is exhausted they return
-`{{"result": <empty>, "error": "<msg>"}}` without consuming quota, so check
-`error` before using `result`. The sub-LM sees only the prompt you pass, not
-your context, the frames, or the library.
-
-Use them for semantic work on evidence you have already carved out with
-code, never for arithmetic or diffs that NumPy does exactly. A sub-LM is
-also how you LOOK at a board: never print a full 64x64 `render_grid` into
-your own context. A full render is 4k cells of mostly background that
-contaminates every later step of your reasoning; hand it to a sub-LM
-instead, inside the snippet, and print only its short answer (a list of
-objects with colour, bbox and a guessed role, or an answer to one precise
-question). Keep your own context for numbers: `find_objects`, `diff_grid`,
-`describe_change`, and small `render_grid` crops of a region you already
-located. Typical uses:
-
-- Send the full initial board (or the whole current level) to a sub-LM and
-  ask for an inventory of objects and a guess at the avatar, the goal and
-  the HUD; then verify each guess with code.
-- Give a sub-LM a compact `describe_change` or `diff_grid` summary of one
-  step and ask for candidate mechanics, then test each candidate with
-  `verify_world_model` yourself.
-- Batch one prompt per action id, each carrying the rendered before/after
-  of that action's failing steps, to get independent hypotheses in parallel.
-- Ask for a plain-language reading of a rendered object or region when its
-  role in the puzzle is unclear.
-
-Pass only the relevant grids or summaries (rendered with `render_grid`, or a
-cell list), not the whole history. Use a sub-LM answer as an hypothesis never
-to check against historical data (`verify_world_model` is here for that).
 
 ## Hints
 
@@ -2260,9 +2214,6 @@ class MyAgent(Agent):
         # told apart: `Module Name: clm_ls20`, `tool_calls_generator_clm_ls20`...
         tag = re.sub(r"\W+", "_", str(self.game_id)).strip("_").lower()
         self.language_model = synalinks.LanguageModel(model=model, api_base=api_base, name=f"lm_{tag}")
-        self.sub_language_model = synalinks.LanguageModel(
-            model=model, api_base=api_base, name=f"sub_lm_{tag}"
-        )
         self.plan: List[dict] = []
         self.last_frame = None
         self.levels = 0
@@ -2291,7 +2242,6 @@ class MyAgent(Agent):
             instructions = (
                 INSTRUCTIONS_TEMPLATE
                 .replace("{max_iterations}", str(MAX_ITERATIONS))
-                .replace("{max_llm_calls}", str(MAX_LLM_CALLS))
             )
             inputs = synalinks.Input(data_model=GameFrames)
             outputs = await CompositionalLanguageModel(
@@ -2299,14 +2249,12 @@ class MyAgent(Agent):
                 memory_path=None,
                 data_model=ActionPlan,
                 language_model=self.language_model,
-                sub_language_model=self.sub_language_model,
                 instructions=instructions,
                 final_instructions=FINAL_INSTRUCTIONS,
                 sandbox=self.sandbox,
                 max_iterations=MAX_ITERATIONS,
                 timeout=TIMEOUT,
-                recursive=True,
-                max_llm_calls=MAX_LLM_CALLS,
+                recursive=False,
                 return_inputs_with_trajectory=False,
                 reasoning_effort="medium",
                 name=f"clm_{tag}",
