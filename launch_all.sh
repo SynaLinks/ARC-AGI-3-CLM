@@ -1,0 +1,17 @@
+#!/bin/bash
+# Run every game under environment_files/, at most MAX_PARALLEL at a time.
+# Each game process (agent host + Mirage sandbox) needs ~0.5 GB at init and
+# grows ~3 MB per snippet; 25 at once OOM-killed a 16 GB machine (2026-08-27).
+cd "$(dirname "$0")"
+MAX_PARALLEL=${MAX_PARALLEL:-4}
+run_game() {
+  g=$1
+  timeout -k 30 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1
+  rc=$?; [ $rc -eq 124 ] && echo '[HARNESS] timeout: killed after 45m' >> run_$g.log
+  echo "[HARNESS] exit code $rc" >> run_$g.log
+}
+for g in $(ls environment_files); do
+  while [ "$(jobs -rp | wc -l)" -ge "$MAX_PARALLEL" ]; do sleep 5; done
+  run_game $g &
+done
+wait; echo "[LAUNCH] all games finished"

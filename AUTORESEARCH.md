@@ -57,6 +57,14 @@ for g in ls20 tr87 vc33 ft09; do
 done; wait
 ```
 
+**Never run more than 4 games at once.** Each game process (agent host plus
+its Mirage sandbox) takes ~0.5 GB at init and grows ~3 MB per snippet; on
+2026-08-27 launching all 25 games in parallel exhausted the machine's 16 GB
+and the OOM killer took the desktop down. To sweep every game use
+`launch_all.sh`, which runs the same command through a bounded pool
+(`MAX_PARALLEL=4` by default, 6 at the very most); a full 25-game sweep at
+4-wide takes about 5 hours.
+
 One `play_local.py` process per game, output redirected to `run_<g>.log`,
 each under `timeout 45m`: the game is killed (SIGTERM; SIGINT does not stop
 it, the agent sits inside its event loop) when the wall-clock budget runs
