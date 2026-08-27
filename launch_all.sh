@@ -5,6 +5,7 @@
 cd "$(dirname "$0")"
 ./memwatch.sh > memwatch.out 2>&1 & MEMWATCH=$!
 trap 'kill $MEMWATCH 2>/dev/null' EXIT
+GAMES=""
 MAX_PARALLEL=${MAX_PARALLEL:-4}
 run_game() {
   g=$1
@@ -13,7 +14,7 @@ run_game() {
   echo "[HARNESS] exit code $rc" >> run_$g.log
 }
 for g in $(ls environment_files); do
-  while [ "$(jobs -rp | wc -l)" -ge "$MAX_PARALLEL" ]; do sleep 5; done
-  run_game $g &
+  while [ "$(jobs -rp | wc -l)" -ge "$((MAX_PARALLEL + 1))" ]; do sleep 5; done
+  run_game $g & GAMES="$GAMES $!"
 done
-wait; echo "[LAUNCH] all games finished"
+wait $GAMES; echo "[LAUNCH] all games finished"
