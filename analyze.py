@@ -254,9 +254,10 @@ def analyze(plain, agent, blocks, replays=()):
         row = per_game.get(e.get("game"))
         if row is None:
             continue
+        if e.get("state"):
+            row["state"] = e["state"]
         if e["kind"] == "play":
             row["actions"] += 1
-            row["state"] = e.get("state")
         elif e["kind"] == "level":
             row["levels"] += 1
             if row["first_level"] is None:
@@ -269,10 +270,22 @@ def analyze(plain, agent, blocks, replays=()):
     for g, row in per_game.items():
         evs = [e for e in agent if e.get("game") == g]
         row["minutes"] = round(elapsed(evs) / 60, 1)
+    finished = {r["game"] for r in summary["final_summary"]}
     for r in summary["final_summary"]:
         row = per_game.get(r["game"])
         if row:
             row["state"], row["levels"], row["actions"] = r["state"], r["levels"], r["actions"]
+    for g, row in per_game.items():
+        evs = [e for e in agent if e.get("game") == g]
+        row["last_event"] = evs[-1]["time"] if evs else None
+        if g in finished:
+            row["status"] = "done"
+        elif summary["crash"]:
+            row["status"] = "crash"
+        elif summary["interrupted"]:
+            row["status"] = "killed"
+        else:
+            row["status"] = "running"
     summary["per_game"] = list(per_game.values())
     summary["total_levels"] = sum(r["levels"] for r in per_game.values())
     summary["first_levels"] = "/".join("-" if r["first_level"] is None else str(r["first_level"])
@@ -359,6 +372,19 @@ def fmt_seconds(s):
     return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
+def print_table(rows, total_minutes, note=""):
+    print(f"{'game':8} {'levels':>6} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
+          f"{'snippets':>8} {'errors':>6}  {'state':13} status")
+    for r in rows:
+        status = r["status"] + (f" (last event {r['last_event']})" if r["status"] == "running" and r["last_event"] else "")
+        print(f"{r['game']:8} {r['levels']:6} {('-' if r['first_level'] is None else r['first_level']):>11} "
+              f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
+              f"{r['errors']:6}  {(r['state'] or '?'):13} {status}")
+    first = "/".join("-" if r["first_level"] is None else str(r["first_level"]) for r in rows)
+    print(f"{'TOTAL':8} {sum(r['levels'] for r in rows):6} {first:>11} {sum(r['actions'] for r in rows):7} "
+          f"{total_minutes:7.1f}{note}")
+
+
 def print_report(summary, agent, args):
     a = summary["agent"]
     print(f"run     : {summary['command'] or '?'}")
@@ -377,15 +403,7 @@ def print_report(summary, agent, args):
 
     if summary["per_game"]:
         print()
-        print(f"{'game':8} {'levels':>6} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
-              f"{'snippets':>8} {'errors':>6}  state")
-        for r in summary["per_game"]:
-            print(f"{r['game']:8} {r['levels']:6} {('-' if r['first_level'] is None else r['first_level']):>11} "
-                  f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
-                  f"{r['errors']:6}  {r['state'] or '?'}")
-        print(f"{'TOTAL':8} {summary['total_levels']:6} {summary['first_levels']:>11} "
-              f"{sum(r['actions'] for r in summary['per_game']):7} "
-              f"{sum(r['minutes'] for r in summary['per_game']):7.1f}")
+        print_table(summary["per_game"], sum(r["minutes"] for r in summary["per_game"]))
     print()
     print(f"agent   : {a['events']} events over {fmt_seconds(a['elapsed_s'])} "
           f"({a['first']} → {a['last']}), last state={a['last_state']} levels={a['last_levels']}")
@@ -476,15 +494,7 @@ def main():
 def print_combined(summaries, args):
     """Several logs (one game each, run in parallel): one table, then a short block per log."""
     rows = [r for _, s, _ in summaries for r in s["per_game"]]
-    print(f"{'game':8} {'levels':>6} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
-          f"{'snippets':>8} {'errors':>6}  state")
-    for r in rows:
-        print(f"{r['game']:8} {r['levels']:6} {('-' if r['first_level'] is None else r['first_level']):>11} "
-              f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
-              f"{r['errors']:6}  {r['state'] or '?'}")
-    first = "/".join("-" if r["first_level"] is None else str(r["first_level"]) for r in rows)
-    print(f"{'TOTAL':8} {sum(r['levels'] for r in rows):6} {first:>11} {sum(r['actions'] for r in rows):7} "
-          f"{max((r['minutes'] for r in rows), default=0):7.1f}  (minutes = longest game, they ran in parallel)")
+    print_table(rows, max((r["minutes"] for r in rows), default=0), "  (minutes = longest game, they ran in parallel)")
     for log, s, agent in summaries:
         a = s["agent"]
         print()
