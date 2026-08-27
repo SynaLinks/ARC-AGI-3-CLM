@@ -2261,10 +2261,7 @@ class MyAgent(Agent):
         tag = re.sub(r"\W+", "_", str(self.game_id)).strip("_").lower()
         self.language_model = synalinks.LanguageModel(model=model, api_base=api_base, name=f"lm_{tag}")
         self.sub_language_model = synalinks.LanguageModel(
-            model=model,
-            api_base=api_base,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            name=f"sub_lm_{tag}",
+            model=model, api_base=api_base, name=f"sub_lm_{tag}"
         )
         self.plan: List[dict] = []
         self.last_frame = None
