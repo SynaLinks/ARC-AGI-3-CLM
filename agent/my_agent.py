@@ -251,7 +251,7 @@ You can perform multiple search at once and read the memory in the same turn.
 
 Python functions ONLY defined in the sandbox; call them from snippets using `run_python_code`:
 
-- render_grid, diff_grid, find_objects: inspect a grid or a region of it
+- render_grid, diff_grid, describe_grid, find_objects, background_colors: inspect a grid or a region of it
 - explain_frames: summarize the recorded steps
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures
@@ -293,6 +293,7 @@ Only the ids in `inputs["available_actions"]` are playable now.
 - Coordinate convention, everywhere (memory, snippets, primitives): `x` is the column, `y` is the row, `grid[y, x]` indexes a cell, and `render_grid(grid, x0, y0, x1, y1)` prints rows labelled by `y` with `x` running left to right. Always write positions as `(x=<col>, y=<row>)` and boxes as `x<col0>-<col1>, y<row0>-<row1>`; never bare `(a, b)` pairs, and never row-first.
 - A full-width or full-height strip hugging a board edge that changes on most steps is a \
   timer or step budget, not gameplay; it should be tracked as a deadline, not treated as evidence an action worked.
+- A background is often SEVERAL colours (a checkerboard, a floor plus a frame, a sky over ground). `find_objects` and `plan` exclude all of `background_colors(grid)` by default; check that list with `describe_grid` first, and pass `background=[...]` when it is wrong for the game.
 - Coordinates come from code, never from reading a render: use `find_objects`, `np.nonzero`, `np.argwhere` or `diff_grid` to get x/y and bboxes. Counting characters in a `render_grid` row to find a column is slow and error-prone; a render is only for a quick look at a region you have already located numerically.
 - The first level of a game is the easiest one, don't over complicate it. Once you understand the game mechanics
 and verified them with `verify_world_model` commit a final plan to finish the level.
@@ -1029,13 +1030,16 @@ def describe_grid(grid):
 
     Returns:
         str: Compact string containing ``<width>x<height>`` and one count per
-        colour, ordered by colour ID.
+        colour, ordered by colour ID; the colours ``background_colors``
+        classes as background are marked ``(background)``.
     """
     import numpy as np
     grid = np.asarray(grid)
     values, counts = np.unique(grid, return_counts=True)
+    background = set(background_colors(grid))
     return f"{grid.shape[1]}x{grid.shape[0]} grid, colours " + ", ".join(
-        f"{int(v)} x{int(c)}" for v, c in zip(values, counts)
+        f"{int(v)} x{int(c)}" + (" (background)" if int(v) in background else "")
+        for v, c in zip(values, counts)
     )
 
 
@@ -1120,6 +1124,10 @@ def explain_frames(frames, last=10, unchanged=True):
 def background_color(grid, roi=None):
     """Return the most frequent colour in a grid or inclusive region.
 
+    This is only the DOMINANT background colour; a board's background is
+    often several colours (a checkerboard, a floor plus a frame, a sky over
+    ground). Use ``background_colors`` for the full set.
+
     Args:
         grid (array-like): Two-dimensional grid-like value.
         roi (tuple[int, int, int, int] | None): Inclusive region of interest
@@ -1147,13 +1155,81 @@ def background_color(grid, roi=None):
 
 
 @primitive(status="locked")
+def background_colors(grid, roi=None, min_share=0.2, edge_share=0.05):
+    """Return every colour that behaves as background in a grid or region.
+
+    A background is often several colours: a checkerboard, a floor plus a
+    frame or a border, a sky over ground, a panel drawn in another shade. A
+    colour is background when it is the most frequent one, when it covers at
+    least ``min_share`` of the region, or when its largest connected area
+    covers at least ``edge_share`` of the region and touches two or more of
+    the region's edges (a frame, a strip, a half of the board).
+
+    Args:
+        grid (array-like): Two-dimensional grid-like value.
+        roi (tuple[int, int, int, int] | None): Inclusive region of interest
+            ``(x0, y0, x1, y1)``, the same convention as ``render_grid`` and
+            ``find_objects``. Clamped to the grid. Defaults to the whole grid.
+        min_share (float): Fraction of the region's cells above which a
+            colour counts as background regardless of shape.
+        edge_share (float): Fraction of the region's cells a single
+            connected area of a colour must cover, together with touching
+            at least two edges, to count as background.
+
+    Returns:
+        list[int]: Background colour IDs, most frequent first. Never empty
+            for a non-empty region: the dominant colour is always included.
+    """
+    import numpy as np
+    from scipy import ndimage
+    grid = np.asarray(grid)
+    if roi is not None and grid.ndim == 2:
+        h, w = grid.shape
+        x0, y0, x1, y1 = roi
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(w - 1, int(x1)), min(h - 1, int(y1))
+        if x1 < x0 or y1 < y0:
+            return []
+        grid = grid[y0:y1 + 1, x0:x1 + 1]
+    if grid.size == 0:
+        return []
+    h, w = grid.shape
+    values, counts = np.unique(grid, return_counts=True)
+    order = np.argsort(-counts, kind="stable")
+    result = [int(values[order[0]])]
+    for i in order[1:]:
+        colour, share = int(values[i]), counts[i] / grid.size
+        if share >= min_share:
+            result.append(colour)
+            continue
+        if share < edge_share:
+            continue
+        labels, count = ndimage.label(grid == colour)
+        if not count:
+            continue
+        sizes = ndimage.sum(np.ones_like(labels), labels, range(1, count + 1))
+        biggest = int(np.argmax(sizes)) + 1
+        if sizes[biggest - 1] / grid.size < edge_share:
+            continue
+        area = labels == biggest
+        edges = int(area[0].any()) + int(area[-1].any()) + int(area[:, 0].any()) + int(area[:, -1].any())
+        if edges >= 2:
+            result.append(colour)
+    return result
+
+
+@primitive(status="locked")
 def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, color=None):
     """Extract colour-connected components from a grid.
 
     Args:
         grid (array-like): Two-dimensional grid-like value.
-        background (int | None): Colour to exclude. If omitted, uses
-            ``background_color`` of the region being searched.
+        background (int | Iterable[int] | None): Colour, or several
+            colours, to exclude. If omitted, uses ``background_colors`` of
+            the region being searched, so a multi-colour background (a
+            checkerboard, a floor plus a frame, a sky over ground) is
+            excluded as a whole. Pass a single colour to keep the other
+            background colours as objects.
         connectivity (int): ``4`` for edge adjacency or ``8`` for edge and
             corner adjacency.
         colors (Iterable[int] | None): Optional colour IDs to retain before
@@ -1187,11 +1263,12 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
         grid = grid[y0:y1 + 1, x0:x1 + 1]
         ox, oy = x0, y0
     if background is None:
-        background = background_color(grid)
+        background = background_colors(grid)
+    background = {int(background)} if np.isscalar(background) else {int(c) for c in background}
     structure = np.ones((3, 3), dtype=bool) if connectivity == 8 else None
     objects = []
     for colour in np.unique(grid):
-        if colour == background or (colors is not None and colour not in colors):
+        if int(colour) in background or (colors is not None and colour not in colors):
             continue
         labels, count = ndimage.label(grid == colour, structure=structure)
         for label, box in enumerate(ndimage.find_objects(labels), 1):
@@ -1616,11 +1693,10 @@ def plan_click_targets(grid):
     """
     import numpy as np
     h, w = grid.shape
-    values, counts = np.unique(grid, return_counts=True)
-    majority = int(values[np.argmax(counts)])
+    background = background_colors(grid)
     points = []
     try:
-        objects = find_objects(grid, background=majority, connectivity=8)
+        objects = find_objects(grid, background=background, connectivity=8)
     except Exception:
         objects = []
     for obj in sorted(objects, key=lambda o: (o.get("color", 0), -o.get("size", 0))):
@@ -1634,7 +1710,7 @@ def plan_click_targets(grid):
             point = (int(round(x)), int(round(y)))
             if 0 <= point[0] < w and 0 <= point[1] < h and point not in points:
                 points.append(point)
-    fallback = [(int(x), int(y)) for y, x in np.argwhere(grid != majority)]
+    fallback = [(int(x), int(y)) for y, x in np.argwhere(~np.isin(grid, background))]
     if len(fallback) > 63:
         fallback = fallback[::max(1, len(fallback) // 63)][:63]
     for point in [*fallback, (w // 2, h // 2)]:
