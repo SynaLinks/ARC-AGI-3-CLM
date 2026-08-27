@@ -51,14 +51,17 @@ process per game in parallel, each writing its own log:
 
 ```
 for g in ls20 tr87 vc33 ft09; do
-  timeout -s INT -k 60 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1 &
+  ( timeout -k 30 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1;
+    rc=$?; [ $rc -eq 124 ] && echo '[HARNESS] timeout: killed after 45m' >> run_$g.log;
+    echo "[HARNESS] exit code $rc" >> run_$g.log ) &
 done; wait
 ```
 
 One `play_local.py` process per game, output redirected to `run_<g>.log`,
-each under `timeout -s INT 45m`: the game is interrupted with SIGINT when
-the wall-clock budget runs out, and `analyze.py` then shows it as `killed`
-with the levels and actions it reached. **Every experiment therefore has the
+each under `timeout 45m`: the game is killed (SIGTERM; SIGINT does not stop
+it, the agent sits inside its event loop) when the wall-clock budget runs
+out, a `[HARNESS]` line records it, and `analyze.py` then shows it as
+`killed` with the levels and actions it reached. **Every experiment therefore has the
 same fixed time budget per game, 45 minutes**, like a fixed training budget:
 the question is how much the agent achieves inside it, and the step cap is
 only a ceiling. (`make play-parallel` runs the same four games without the
@@ -225,7 +228,8 @@ way, you can rewind but you should probably do this very very sparingly (if
 ever).
 
 **Timeout**: every game is capped at 45 minutes by the `timeout` on the
-launch command, so an experiment lasts 45 minutes plus startup, whatever
+launch command (use it exactly as written: `wait` blocks until every game
+has finished or been killed), so an experiment lasts 45 minutes plus startup, whatever
 the agent does. A game
 that ends `killed` is not a failure, it is the normal end of the budget;
 its levels and actions count. Only a game with no `[AGENT]` events at all,

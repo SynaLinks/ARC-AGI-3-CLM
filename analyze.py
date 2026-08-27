@@ -208,6 +208,9 @@ def analyze(plain, agent, blocks, replays=()):
     summary["scorecard_url"] = f"{ROOT_URL}/scorecards/{summary['scorecard']}" if summary["scorecard"] else None
     summary["replays"] = list(replays)
     summary["interrupted"] = any("KeyboardInterrupt" in l for l in plain)
+    summary["timed_out"] = any(l.startswith("[HARNESS] timeout") for l in plain)
+    summary["exit_code"] = next((int(m.group(1)) for m in
+                                 (re.match(r"^\[HARNESS\] exit code (\d+)", l) for l in plain) if m), None)
     summary["crash"] = None
     for k, line in enumerate(plain):
         if line.startswith("Traceback (most recent call last):"):
@@ -282,8 +285,10 @@ def analyze(plain, agent, blocks, replays=()):
             row["status"] = "done"
         elif summary["crash"]:
             row["status"] = "crash"
-        elif summary["interrupted"]:
+        elif summary["timed_out"] or summary["interrupted"]:
             row["status"] = "killed"
+        elif summary["exit_code"] is not None:
+            row["status"] = f"exit {summary['exit_code']}"
         else:
             row["status"] = "running"
     summary["per_game"] = list(per_game.values())
@@ -396,6 +401,8 @@ def print_report(summary, agent, args):
         print(f"CRASH   : {summary['crash']}")
     if summary["interrupted"]:
         print("NOTE    : run was interrupted (KeyboardInterrupt)")
+    if summary["timed_out"]:
+        print("NOTE    : run was killed by the wall-clock budget (timeout)")
     for r in summary["final_summary"]:
         print(f"RESULT  : {r['game']} levels={r['levels']} actions={r['actions']} state={r['state']}")
     if summary["score"]:
