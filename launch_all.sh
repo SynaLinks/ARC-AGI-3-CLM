@@ -3,6 +3,8 @@
 # Each game process (agent host + Mirage sandbox) needs ~0.5 GB at init and
 # grows ~3 MB per snippet; 25 at once OOM-killed a 16 GB machine (2026-08-27).
 cd "$(dirname "$0")"
+./memwatch.sh > memwatch.out 2>&1 & MEMWATCH=$!
+trap 'kill $MEMWATCH 2>/dev/null' EXIT
 MAX_PARALLEL=${MAX_PARALLEL:-4}
 run_game() {
   g=$1

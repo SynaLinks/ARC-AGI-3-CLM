@@ -57,6 +57,12 @@ for g in ls20 tr87 vc33 ft09; do
 done; wait
 ```
 
+**Memory watchdog.** A snippet with a runaway loop (an `append` in a loop
+that never advances) fills 11 GB in 40 s, faster than the sandbox timeout;
+the launchers therefore start `memwatch.sh`, which kills any python process
+above 3 GB RSS. The agent sees `process exited with code 137` as the
+snippet's error and carries on. Do not launch games without it.
+
 **Never run more than 4 games at once.** Each game process (agent host plus
 its Mirage sandbox) takes ~0.5 GB at init and grows ~3 MB per snippet; on
 2026-08-27 launching all 25 games in parallel exhausted the machine's 16 GB
