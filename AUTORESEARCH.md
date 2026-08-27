@@ -50,12 +50,19 @@ Each experiment is one run of the agent against the four target games, one
 process per game in parallel, each writing its own log:
 
 ```
-make play-parallel            # GAMES="ls20 tr87 vc33 ft09" STEPS=200 by default
+for g in ls20 tr87 vc33 ft09; do
+  timeout -s INT -k 60 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1 &
+done; wait
 ```
 
-It launches `scripts/play_local.py --game <g>` for every game in `GAMES`
-with output redirected to `run_<g>.log`, waits for all of them, and prints
-the combined table (`python analyze.py run_*.log`). The four processes share
+One `play_local.py` process per game, output redirected to `run_<g>.log`,
+each under `timeout -s INT 45m`: the game is interrupted with SIGINT when
+the wall-clock budget runs out, and `analyze.py` then shows it as `killed`
+with the levels and actions it reached. **Every experiment therefore has the
+same fixed time budget per game, 45 minutes**, like a fixed training budget:
+the question is how much the agent achieves inside it, and the step cap is
+only a ceiling. (`make play-parallel` runs the same four games without the
+time cap; do not use it for experiments.) The four processes share
 the vLLM server, which batches their requests; every Synalinks module is
 named after its game (`clm_ls20`, `lm_tr87`, …) so the logs stay
 attributable even when they are mixed. Never `tee` or `cat` a log into your
@@ -84,8 +91,8 @@ context: each is several MB of debug blocks. Read them only through
   `environment_files/` from the agent, nothing that would not transfer to an
   unseen game. The competition runs on hidden games.
 
-**The goal is simple: clear levels fast, on every game.** Two numbers, read
-from `python analyze.py`:
+**The goal is simple: clear levels fast, on every game, inside the 45-minute
+budget.** Two numbers, read from `python analyze.py`:
 
 1. `levels`: total levels completed over the four games (the sum of the
    `RESULT` lines), higher is better.
@@ -169,7 +176,8 @@ commit    levels    first    actions    minutes    status    description
    with `/`, `-` for a game that never cleared one (e.g. `37/-/-/12`) — use
    `-/-/-/-` for crashes
 4. total actions used over the four games (e.g. 637) — use 0 for crashes
-5. wall-clock minutes of the slowest game, round to .1f — use 0.0 for crashes
+5. wall-clock minutes of the slowest game, round to .1f (45.0 when it ran to
+   the budget) — use 0.0 for crashes
 6. status: `keep`, `discard`, or `crash`
 7. short text description of what this experiment tried
 
@@ -194,8 +202,9 @@ LOOP FOREVER:
    code. Before the first run of a change, check it still loads:
    `.venv/bin/python -c "import ast; ast.parse(open('agent/my_agent.py').read())"`.
 3. `git commit`.
-4. Run the experiment: `make play-parallel` (same `GAMES`/`STEPS` as the
-   baseline, always). It blocks until the slowest game finishes.
+4. Run the experiment with the launch loop above (same games, `timeout` and
+   `--max-steps` as the baseline, always). It blocks until the slowest game
+   finishes or the budget expires.
 5. Read out the results: `python analyze.py run_*.log` (combined table), then
    `python analyze.py run_<g>.log` for the game you want to look into.
 6. If a game has no `RESULT` line, its process crashed. `analyze.py` shows the
@@ -215,12 +224,14 @@ branch so that you can iterate. If you feel like you're getting stuck in some
 way, you can rewind but you should probably do this very very sparingly (if
 ever).
 
-**Timeout**: 200 steps on one game takes roughly 30–90 minutes, depending on
-how much the agent thinks per action; the four games run in parallel, so an
-experiment lasts as long as its slowest game. If a run exceeds 3 hours, kill
-it (`pkill -f play_local.py`) and treat it as a failure (discard and revert).
-To check on a run without waiting, `python analyze.py run_*.log -t 5` works
-on the logs while they are being written.
+**Timeout**: every game is capped at 45 minutes by the `timeout` on the
+launch command, so an experiment lasts 45 minutes plus startup, whatever
+the agent does. A game
+that ends `killed` is not a failure, it is the normal end of the budget;
+its levels and actions count. Only a game with no `[AGENT]` events at all,
+or a Python traceback, is a crash. To check on a run without waiting,
+`python analyze.py run_*.log -t 5` works on the logs while they are being
+written.
 
 **Crashes**: if a run crashes (a Python exception in the agent, the sandbox
 dying, the vLLM server going away), use your judgment: if it's something dumb
@@ -254,7 +265,7 @@ changes to the prompt structure, the primitive set or the planner. The loop
 runs until the human interrupts you, period.
 
 As an example use case, a user might leave you running while they sleep. With
-one experiment every 1–2 hours, that is 4–8 experiments over a night:
+one experiment every ~50 minutes, that is about 8–10 experiments over a night:
 choose them well, and prefer ideas that address what the last run's
 `analyze.py` output showed on all four games rather than on one.
 The user then wakes up to experimental results, all completed by you while
