@@ -117,6 +117,8 @@ class GameFrames(synalinks.DataModel):
             played.
         available_actions (List[int]): Action ids (1-7) the game offers on
             ``latest_frame``; the plan may only use these.
+        level_start (List[List[int]]): Grid the current level started on,
+            what a RESET brings the game back to.
     """
     frames: List[FrameData] = synalinks.Field(
         description=(
@@ -132,6 +134,9 @@ class GameFrames(synalinks.DataModel):
             "Action ids (1-7) the game offers right now; 6 is the click. "
             "Submitted actions outside this list are discarded."
         ),
+    )
+    level_start: List[List[int]] = synalinks.Field(
+        description="64x64 grid the current level started on: the grid a RESET (id 0) returns to.",
     )
 
 
@@ -300,6 +305,7 @@ and verified them with `verify_world_model` commit a final plan to finish the le
 - Frames are plain dicts, always read through `inputs`: `inputs["frames"]` (oldest first), `inputs["latest_frame"]`, `inputs["available_actions"]`. There is no bare `frames` or `latest_frame` name. A frame's `"frame"` field is a LIST of sub-frames (shape `(n, 64, 64)`), never a grid: the current grid is `frame["frame"][-1]`. Several sub-frames mean an ANIMATION, nothing more: a level clear plays one, but so does a death, a failed attempt or a level restart. The only win signals are `levels_completed` going up or `state == "WIN"`; on such a frame the grid the level was cleared on is `frame["frame"][0]`. An animation after which `levels_completed` is unchanged and the level is presented again from its start is a LOSS or a restart: the sequence you played was wrong, never conclude that the fields are unreliable. A frame dict looks like \
 `{{"frame": [<64x64 grid>, ...], "state": "NOT_FINISHED", "levels_completed": 0, "action_input": {{"id": 3, "data": {{}}}}, "available_actions": [1, 2, 3, 4]}}`; \
 `action_input` is the action that PRODUCED the frame (`id` 0 is RESET, ACTION6 carries `x`/`y` in `data`). \
+RESET (`id` 0) is a submittable action that restarts the current level on `inputs["level_start"]` for the cost of one action (`world_model_action0`), except that a RESET with nothing played since the level started, or after a WIN, restarts the whole game from level 1. \
 Cast NumPy scalars with `int(...)` before `%d`/`str` formatting.
 - Submit from a snippet: `submit(result=plan(inputs["frames"], inputs["latest_frame"]))`, or a hand-written probe \
 `submit(result={{"actions": [{{"id": 6, "data": {{"x": 12, "y": 40}}}}]}})`.
@@ -1337,6 +1343,26 @@ def is_game_over(grid):
     )
 
 
+@primitive(status="locked")
+def world_model_action0(grid):
+    """Predict the grid after RESET: the current level's start grid.
+
+    A RESET restarts the current level and costs one action; what it shows
+    is ``inputs["level_start"]``, which the harness keeps up to date, so this
+    rule never needs writing. A RESET played when nothing has been played
+    since the level started, or after a WIN, restarts the whole game
+    instead (back to level 1) and is not modelled here.
+
+    Args:
+        grid (np.ndarray): Current two-dimensional NumPy grid (ignored).
+
+    Returns:
+        np.ndarray: The level's start grid.
+    """
+    import numpy as np
+    return np.asarray(inputs["level_start"])
+
+
 @primitive(status="defined")
 def world_model_action1(grid):
     """Predict the grid after ACTION1.
@@ -1508,7 +1534,9 @@ def world_model(grid, action, x=None, y=None):
             raise ValueError("ACTION6 (click) needs both x and y")
     elif x is not None or y is not None:
         raise ValueError(f"x/y only apply to ACTION6, not to ACTION{action}")
-    if action == 1:
+    if action == 0:
+        next_grid = world_model_action0(grid)
+    elif action == 1:
         next_grid = world_model_action1(grid)
     elif action == 2:
         next_grid = world_model_action2(grid)
@@ -2383,6 +2411,19 @@ class MyAgent(Agent):
         self.levels = latest_frame.levels_completed
 
         if not self.plan:
+            # The current level's start grid: the frame produced by the last
+            # RESET, or the last sub-frame of the frame where levels went up.
+            history = list(frames) if frames and frames[-1] is latest_frame else [*frames, latest_frame]
+            level_start = history[0].frame[-1] if history and history[0].frame else []
+            for i in range(len(history) - 1, 0, -1):
+                if not history[i].frame:
+                    continue
+                if self.actions_at.get(i, (0, {}))[0] == 0 or (
+                    history[i].levels_completed != history[i - 1].levels_completed
+                ):
+                    level_start = history[i].frame[-1]
+                    break
+
             async def investigate():
                 result = await self.investigator(GameFrames(
                     frames=[
@@ -2406,6 +2447,7 @@ class MyAgent(Agent):
                         if not latest_frame.available_actions
                         or action in latest_frame.available_actions
                     ],
+                    level_start=level_start,
                 ))
                 payload = result.get_json() if result is not None and hasattr(result, "get_json") else (
                     dict(result) if result is not None else {}
@@ -2416,10 +2458,10 @@ class MyAgent(Agent):
                         action_id = int(planned["id"])
                     except (KeyError, TypeError, ValueError):
                         continue
-                    if action_id not in ACTIONS or (
+                    if action_id != 0 and (action_id not in ACTIONS or (
                         latest_frame.available_actions
                         and action_id not in latest_frame.available_actions
-                    ):
+                    )):
                         continue
                     moves.append({"id": action_id, "data": dict(planned.get("data") or {})})
                 return moves
