@@ -100,6 +100,8 @@ if not LOG.handlers:
 # Do not point this at a filesystem path for Kaggle submissions.
 DEFAULT_GRAPH_URI = "ladybug://:memory:"
 BUILTINS = set(dir(builtins))
+# Names the sandbox defines for every snippet; a primitive may use them freely.
+SANDBOX_GLOBALS = {"inputs"}
 
 MAX_ITERATIONS = 15
 TIMEOUT = 120
@@ -648,6 +650,7 @@ class DependencyGraph:
             unresolved[name] = {
                 reference for reference in analysis["references"]
                 if reference not in existing and reference not in defined
+                and reference not in SANDBOX_GLOBALS
             }
             blocked[name] = set()
             for reference in analysis["references"]:
@@ -717,6 +720,7 @@ class DependencyGraph:
             )
             for analysis in analyses
             for reference in analysis["references"]
+            if reference not in SANDBOX_GLOBALS
         ]
         if relations:
             await self.knowledge_base.update_relations(relations)
