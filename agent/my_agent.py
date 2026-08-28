@@ -190,8 +190,13 @@ description of each of them -->
 
 FINAL_INSTRUCTIONS = """Return the action plan to play next. The result must
 have one field, `actions`: a list of `{"id": <1-7>, "data": {...}}` in play
-order, ACTION6 carrying `x`/`y` in `data`. Normally this is exactly `plan(inputs["frames"],
-inputs["latest_frame"])` over the world model you just improved."""
+order, ACTION6 carrying `x`/`y` in `data`. This is the output of
+`plan(inputs["frames"], inputs["latest_frame"])` you computed in a snippet,
+copied as is. If you never ran `plan` in this investigation, return at most
+ONE probe action with a stated prediction, or an empty list (the harness then
+plays one random action and investigates again). Never hand-write a
+sequence of actions here: the harness plays it blindly and drops it at the
+first action that leaves the frame unchanged."""
 
 INSTRUCTIONS_TEMPLATE = f'''You are discovering an unknown 64x64 grid puzzle.
 {COLORMAP}
