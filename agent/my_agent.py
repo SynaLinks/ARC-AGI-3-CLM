@@ -2591,9 +2591,15 @@ class MyAgent(Agent):
                       for m in self.plan])
 
         if not self.plan:
-            action = GameAction.RESET
-            action.reasoning = "CLM returned no legal move"
-            LOG.info("step=%d no legal move -> RESET", step)
+            # Empty plan: play one random offered action; the plan stays empty
+            # so the next turn investigates again on the new frame.
+            offered = [a for a in ACTIONS if not latest_frame.available_actions
+                       or a in latest_frame.available_actions] or list(ACTIONS)
+            action = GameAction.from_id(int(random.choice(offered)))
+            if action.is_complex():
+                action.set_data({"x": random.randrange(64), "y": random.randrange(64)})
+            action.reasoning = "CLM returned no legal move: random action"
+            LOG.info("step=%d no legal move -> random %s", step, action.name)
         else:
             move = self.plan.pop(0)
             action = GameAction.from_id(int(move["id"]))
