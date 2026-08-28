@@ -261,7 +261,7 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 - render_grid, diff_grid, describe_grid, find_objects, background_colors: inspect a grid or a region of it
 - explain_frames: summarize the recorded steps
 - world_model: apply an action id to a grid with your `world_model_action*` rules
-- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures
+- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures; timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
 - submit: hand in the action plan and end the run
 
@@ -1608,6 +1608,13 @@ def verify_world_model(frames):
         - ``unknown`` mapping unimplemented action ids, and the names
           ``"is_won"`` / ``"is_game_over"`` when those are unimplemented,
           to their exception messages.
+        - ``ignored_cells``: ``strip``, the cells of a border band (3 rows
+          or columns from an edge) that change on at least half of the
+          recorded steps, i.e. a timer or step budget; ``systematic``, up
+          to 64 cells wrong in at least 80% of the failing steps, i.e. a
+          decoration or HUD detail the rules get wrong by a constant.
+          Neither counts as a failure: the rules are judged on gameplay
+          cells only. Fix a systematic set once, or leave it.
         - ``uncertainty`` mapping offered action ids to smoothed estimated
           error rates ``plan`` discounts rollouts by.
 
@@ -1660,7 +1667,28 @@ def verify_world_model(frames):
                     "actual": actual == positive,
                 })
 
+    # HUD cells: a timer or step-budget strip along the border changes on
+    # most recorded steps whatever the action; the rules are not judged on it.
+    changes = []
+    for previous, current in zip(shown, shown[1:]):
+        a = np.asarray(previous["frame"][-1], dtype=np.int64)
+        b = np.asarray(current["frame"][0 if truth(previous, current) == "WIN" else -1], dtype=np.int64)
+        if a.shape == b.shape:
+            changes.append(a != b)
+    strip = set()
+    if len(changes) >= 3:
+        stack = np.stack(changes)
+        h, w, band = stack.shape[1], stack.shape[2], 3
+        row_rate, col_rate = stack.any(axis=2).mean(axis=0), stack.any(axis=1).mean(axis=0)
+        for r in [*range(min(band, h)), *range(max(0, h - band), h)]:
+            if row_rate[r] >= 0.5:
+                strip |= {(int(x), int(r)) for x in np.nonzero(stack[:, r, :].any(axis=0))[0]}
+        for c in [*range(min(band, w)), *range(max(0, w - band), w)]:
+            if col_rate[c] >= 0.5:
+                strip |= {(int(c), int(y)) for y in np.nonzero(stack[:, :, c].any(axis=0))[0]}
+
     # Transitions, replayed with the action rules.
+    raw = []
     for index, (previous, current) in enumerate(zip(shown, shown[1:])):
         action_input = current.get("action_input") or {}
         action = int(action_input.get("id") or 0)
@@ -1673,14 +1701,32 @@ def verify_world_model(frames):
         except NotImplementedError as exc:
             unknown.setdefault(action, str(exc))
             continue
-        checked += 1
-        counts[action][0] += 1
         actual_state = truth(previous, current)
         after = current["frame"][0 if actual_state == "WIN" else -1]
         wrong = diff_grid(predicted["grid"], after)
         wrong_state = None
         if predicted["state"] != "UNKNOWN" and predicted["state"] != actual_state:
             wrong_state = (predicted["state"], actual_state)
+        raw.append((index, action, wrong, wrong_state))
+
+    # Systematic cells: the same few cells wrong in nearly every failing
+    # step (a decoration or HUD detail the rules get wrong by a constant).
+    failing = [set((x, y) for x, y, _, _ in wrong) for _, _, wrong, _ in raw if wrong]
+    systematic = set()
+    if len(failing) >= 2:
+        tally = {}
+        for cells in failing:
+            for cell in cells:
+                tally[cell] = tally.get(cell, 0) + 1
+        systematic = {cell for cell, n in tally.items() if n >= 0.8 * len(failing)}
+        if len(systematic) > 64:
+            systematic = set()
+    ignored = systematic | strip
+
+    for index, action, wrong, wrong_state in raw:
+        checked += 1
+        counts[action][0] += 1
+        wrong = [cell for cell in wrong if (cell[0], cell[1]) not in ignored]
         if not wrong and wrong_state is None:
             passed += 1
             continue
@@ -1699,6 +1745,10 @@ def verify_world_model(frames):
         "passed": passed,
         "failed": checked - passed,
         "failures": failures,
+        "ignored_cells": {
+            "strip": sorted(strip),
+            "systematic": sorted(systematic),
+        },
         "predicate_failures": predicate_failures,
         "unknown": unknown,
         "uncertainty": {
