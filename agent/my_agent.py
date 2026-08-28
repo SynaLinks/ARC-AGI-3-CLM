@@ -1771,7 +1771,8 @@ def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60
     """Find the shortest action sequence the world model predicts to win.
 
     Deterministic graph search, no heuristics. The states reachable from
-    ``latest_frame`` are expanded breadth first: every offered action id is
+    ``latest_frame`` are expanded breadth first: every offered action id,
+    plus RESET (id 0, back to ``inputs["level_start"]`` at cost 1), is
     applied with ``world_model``, and identical predicted grids become one
     node.
     ``"GAME_OVER"`` states are kept as dead ends and never expanded. The
@@ -1813,7 +1814,8 @@ def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60
 
     deadline = time.monotonic() + float(time_budget)
     grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
-    available = [a for a in (latest_frame.get("available_actions") or range(1, 8)) if 1 <= a <= 7]
+    # RESET (0) is always available: it restarts the level on inputs["level_start"].
+    available = [0] + [a for a in (latest_frame.get("available_actions") or range(1, 8)) if 1 <= a <= 7]
     simple = [(a, None, None) for a in available if a != 6]
     seen = {
         np.asarray(f["frame"][-1], dtype=np.int64).tobytes()
@@ -1870,7 +1872,7 @@ def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60
                     frontier.append(v)
             if v == u:
                 continue  # no-op action: nothing to travel along
-            cost = 1.0 + float(uncertainty.get(action, 0.5))
+            cost = 1.0 + float(uncertainty.get(action, 0.0 if action == 0 else 0.5))
             if (u, v) not in edges or cost < edges[(u, v)][0]:
                 edges[(u, v)] = (cost, action, x, y)
 
