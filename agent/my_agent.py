@@ -2385,6 +2385,62 @@ class MyAgent(Agent):
         # Stop once we win. Don't stop on GAME_OVER — we want to RESET and retry.
         return latest_frame.state is GameState.WIN
 
+    def level_start(self, frames: list[FrameData], latest_frame: FrameData) -> list:
+        """Grid the current level started on: the frame produced by the last
+        RESET, or the last sub-frame of the frame where levels went up."""
+        history = list(frames) if frames and frames[-1] is latest_frame else [*frames, latest_frame]
+        start = history[0].frame[-1] if history and history[0].frame else []
+        for i in range(len(history) - 1, 0, -1):
+            if not history[i].frame:
+                continue
+            if self.actions_at.get(i, (0, {}))[0] == 0 or (
+                history[i].levels_completed != history[i - 1].levels_completed
+            ):
+                start = history[i].frame[-1]
+                break
+        return start
+
+    def game_frames(self, frames: list[FrameData], latest_frame: FrameData) -> GameFrames:
+        """The investigator's input: the history with each frame's producing
+        action patched in, the offered actions and the level's start grid."""
+        def produced_by(index: int) -> ActionInput:
+            action, data = self.actions_at.get(index, (0, {}))
+            return ActionInput(
+                id=GameAction.RESET if action == 0 else GameAction[f"ACTION{action}"],
+                data=dict(data or {}),
+            )
+        return GameFrames(
+            frames=[frame.model_copy(update={"action_input": produced_by(i)})
+                    for i, frame in enumerate(frames)],
+            latest_frame=latest_frame.model_copy(update={"action_input": produced_by(len(frames) - 1)}),
+            available_actions=[
+                action for action in ACTIONS
+                if not latest_frame.available_actions
+                or action in latest_frame.available_actions
+            ],
+            level_start=self.level_start(frames, latest_frame),
+        )
+
+    async def investigate(self, frames: list[FrameData], latest_frame: FrameData) -> List[dict]:
+        """Run the investigator once and return its plan as legal moves."""
+        result = await self.investigator(self.game_frames(frames, latest_frame))
+        payload = result.get_json() if result is not None and hasattr(result, "get_json") else (
+            dict(result) if result is not None else {}
+        )
+        moves = []
+        for planned in payload.get("actions") or []:
+            try:
+                action_id = int(planned["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if action_id != 0 and (action_id not in ACTIONS or (
+                latest_frame.available_actions
+                and action_id not in latest_frame.available_actions
+            )):
+                continue
+            moves.append({"id": action_id, "data": dict(planned.get("data") or {})})
+        return moves
+
     def choose_action(
         self, frames: list[FrameData], latest_frame: FrameData
     ) -> GameAction:
@@ -2413,68 +2469,13 @@ class MyAgent(Agent):
         self.levels = latest_frame.levels_completed
 
         if not self.plan:
-            # The current level's start grid: the frame produced by the last
-            # RESET, or the last sub-frame of the frame where levels went up.
-            history = list(frames) if frames and frames[-1] is latest_frame else [*frames, latest_frame]
-            level_start = history[0].frame[-1] if history and history[0].frame else []
-            for i in range(len(history) - 1, 0, -1):
-                if not history[i].frame:
-                    continue
-                if self.actions_at.get(i, (0, {}))[0] == 0 or (
-                    history[i].levels_completed != history[i - 1].levels_completed
-                ):
-                    level_start = history[i].frame[-1]
-                    break
-
-            async def investigate():
-                result = await self.investigator(GameFrames(
-                    frames=[
-                        frame.model_copy(update={"action_input": ActionInput(
-                            id=GameAction.RESET if action == 0 else GameAction[f"ACTION{action}"],
-                            data=dict(data or {}),
-                        )})
-                        for i, frame in enumerate(frames)
-                        for action, data in [self.actions_at.get(i, (0, {}))]
-                    ],
-                    latest_frame=latest_frame.model_copy(update={"action_input": ActionInput(
-                        id=(
-                            GameAction.RESET
-                            if self.actions_at.get(len(frames) - 1, (0, {}))[0] == 0
-                            else GameAction[f"ACTION{self.actions_at.get(len(frames) - 1, (0, {}))[0]}"]
-                        ),
-                        data=dict(self.actions_at.get(len(frames) - 1, (0, {}))[1] or {}),
-                    )}),
-                    available_actions=[
-                        action for action in ACTIONS
-                        if not latest_frame.available_actions
-                        or action in latest_frame.available_actions
-                    ],
-                    level_start=level_start,
-                ))
-                payload = result.get_json() if result is not None and hasattr(result, "get_json") else (
-                    dict(result) if result is not None else {}
-                )
-                moves = []
-                for planned in payload.get("actions") or []:
-                    try:
-                        action_id = int(planned["id"])
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    if action_id != 0 and (action_id not in ACTIONS or (
-                        latest_frame.available_actions
-                        and action_id not in latest_frame.available_actions
-                    )):
-                        continue
-                    moves.append({"id": action_id, "data": dict(planned.get("data") or {})})
-                return moves
-
             self.investigations += 1
             LOG.info("investigate #%d start step=%d frames=%d subframes=%d state=%s levels=%d available=%s",
                      self.investigations, step, len(frames), len(latest_frame.frame or []),
                      state, latest_frame.levels_completed, latest_frame.available_actions)
             started = time.monotonic()
             try:
-                self.plan = self.loop.run_until_complete(investigate())
+                self.plan = self.loop.run_until_complete(self.investigate(frames, latest_frame))
             except Exception as exc:
                 LOG.info("investigate #%d FAILED after %.0fs: %s: %s",
                          self.investigations, time.monotonic() - started, type(exc).__name__, exc)
