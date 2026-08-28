@@ -1581,8 +1581,12 @@ def world_model(grid, action, x=None, y=None):
 
 
 @primitive(status="locked")
-def verify_world_model(frames):
+def verify_world_model(frames=None, latest_frame=None):
     """Check the current world model against every recorded transition.
+
+    ``verify_world_model()`` checks ``inputs["frames"]``;
+    ``verify_world_model(frames, latest_frame)`` takes the same arguments
+    as ``plan`` (``latest_frame`` is appended when it is not already last).
 
     Two independent checks run over the frames with a non-empty grid:
 
@@ -1630,6 +1634,11 @@ def verify_world_model(frames):
         next level's start.
     """
     import numpy as np
+    if frames is None:
+        frames = inputs["frames"]
+    frames = list(frames)
+    if latest_frame is not None and (not frames or frames[-1] is not latest_frame):
+        frames.append(latest_frame)
     actions = range(1, 8)
     shown = [frame for frame in frames if frame.get("frame")]
     checked, passed, failures, unknown = 0, 0, [], {}
@@ -1825,7 +1834,7 @@ def plan_probe(grid, available):
 
 
 @primitive(status="locked")
-def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60):
+def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, horizon=60):
     """Find the shortest action sequence the world model predicts to win.
 
     Deterministic graph search, no heuristics. The states reachable from
@@ -1849,8 +1858,10 @@ def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60
     first predicted win is fully expanded, whichever comes first.
 
     Args:
-        frames (list[dict]): Complete observed frame history, oldest first.
-        latest_frame (dict): Frame observation to plan from.
+        frames (list[dict]): Complete observed frame history, oldest first;
+            defaults to ``inputs["frames"]``.
+        latest_frame (dict): Frame observation to plan from; defaults to
+            ``inputs["latest_frame"]``.
         time_budget (float, optional): Wall-clock seconds allowed for the
             expansion. Defaults to 20.0.
         max_expansions (int, optional): Maximum number of world-model
@@ -1870,6 +1881,10 @@ def plan(frames, latest_frame, time_budget=20.0, max_expansions=4000, horizon=60
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import dijkstra
 
+    if frames is None:
+        frames = inputs["frames"]
+    if latest_frame is None:
+        latest_frame = inputs["latest_frame"]
     deadline = time.monotonic() + float(time_budget)
     grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
     # RESET (0) is always available: it restarts the level on inputs["level_start"].
