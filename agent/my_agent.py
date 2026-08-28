@@ -263,6 +263,7 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures; timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
+- check_plan: replay a hand-written plan through the world model; the harness drops the rest of a plan at the first action that leaves the frame unchanged, so check a plan before submitting it
 - submit: hand in the action plan and end the run
 
 Every top-level function you define in a snippet using `run_python_code` becomes a primitive too.
@@ -1757,6 +1758,57 @@ def verify_world_model(frames):
             if action in offered
         },
     }
+
+
+@primitive(status="locked")
+def check_plan(actions, latest_frame):
+    """Replay a hand-written plan through the world model before submitting it.
+
+    The harness plays a plan one action at a time and DROPS THE REST of the
+    plan as soon as an action leaves the frame unchanged, so a plan whose
+    first click is a no-op costs an action and returns nothing. This
+    replays the plan with ``world_model`` from ``latest_frame`` and reports,
+    for each action, the predicted state and whether the grid changes.
+
+    Args:
+        actions (list[dict]): The plan, as submitted: ``{"id": <1-7 or 0>,
+            "data": {"x": .., "y": ..}}`` per action.
+        latest_frame (dict): The frame to plan from, ``inputs["latest_frame"]``.
+
+    Returns:
+        dict: ``steps``, one per action up to the first problem, each with
+            ``index``, ``action``, ``changes`` (bool), ``state``, and
+            ``changed_cells`` (count); ``ok`` when every action changes the
+            grid and no rule is unknown; ``problem`` naming the first
+            no-op (``"no-op at index i"``), unknown rule (``"unknown rule
+            for action a"``) or predicted ``GAME_OVER``; ``final_state``.
+    """
+    import numpy as np
+    grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
+    steps, problem, state = [], None, "NOT_FINISHED"
+    for index, planned in enumerate(actions or []):
+        action = int(planned.get("id", 0))
+        data = planned.get("data") or {}
+        try:
+            out = world_model(grid, action, data.get("x"), data.get("y"))
+        except NotImplementedError:
+            problem = f"unknown rule for action {action}"
+            break
+        after = np.asarray(out["grid"], dtype=np.int64)
+        changed = int((after != grid).sum()) if after.shape == grid.shape else -1
+        state = out["state"]
+        steps.append({"index": index, "action": action, "changes": changed != 0,
+                      "state": state, "changed_cells": changed})
+        if changed == 0:
+            problem = f"no-op at index {index}: the harness drops the plan there"
+            break
+        if state == "GAME_OVER":
+            problem = f"predicted GAME_OVER at index {index}"
+            break
+        grid = after
+        if state == "WIN":
+            break
+    return {"ok": problem is None, "problem": problem, "steps": steps, "final_state": state}
 
 
 @primitive(status="locked")
