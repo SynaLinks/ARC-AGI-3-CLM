@@ -266,7 +266,7 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 
 - render_grid, diff_grid, describe_grid, find_objects, background_colors: inspect a grid or a region of it
 - explain_frames: summarize the recorded steps
-- track_objects, scene, scene_diff, name_objects: the abstract world model next to the pixel one. Name the objects once (`name_objects({{"block": 2, "cavity": 7}})`, name -> track id, keep the mapping in MEMORY.md) and every relational text uses your names. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
+- describe_scene, track_objects, scene, scene_diff, name_objects: the abstract world model next to the pixel one. Print `describe_scene()` to look at a state (never print the raw `scene` dict: its cells and masks are thousands of numbers); use `scene`'s tensors in code. Name the objects once (`name_objects({{"block": 2, "cavity": 7}})`, name -> track id, keep the mapping in MEMORY.md) and every relational text uses your names. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures (each with `relations`: which object is misplaced, which contact or alignment the rules got wrong); timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra); with no predicted win it probes toward states that create a new relation between objects (a first contact, an alignment, a shape match)
@@ -1332,7 +1332,7 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
 
     Args:
         frames (list[dict] | None): Frame history, oldest first; defaults
-            to ``inputs["frames"]``.
+            to ``inputs["frames"]`` plus ``inputs["latest_frame"]``.
         latest_frame (dict | None): Appended when not already last.
         background (int | Iterable[int] | None): As in ``find_objects``.
         connectivity (int): As in ``find_objects``; default 8.
@@ -1352,6 +1352,8 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
     from scipy.optimize import linear_sum_assignment
     if frames is None:
         frames = inputs["frames"]
+        if latest_frame is None:
+            latest_frame = inputs.get("latest_frame")
     frames = list(frames)
     if latest_frame is not None and (not frames or frames[-1] is not latest_frame):
         frames.append(latest_frame)
@@ -2358,6 +2360,50 @@ def simulate_plan(actions, latest_frame=None):
         "trajectory": trajectory,
         "final_grid": grid,
     }
+
+
+@primitive(status="locked")
+def describe_scene(grid=None, tracker=None, relations=("contact", "inside", "overlap", "same_shape", "same_color"), background=None):
+    """The abstract state as a short text: objects and the relations that hold.
+
+    Print this, never the raw ``scene`` dict (its ``cells`` and masks are
+    thousands of numbers). One line per object, then the true relations of
+    the kinds asked for, using the names from ``name_objects``.
+
+    Args:
+        grid (array-like | dict | None): Grid or frame; defaults to
+            ``inputs["latest_frame"]``.
+        tracker (dict | None): As in ``scene``.
+        relations (tuple[str]): Relation names to list (see ``scene``);
+            ``()`` lists none, ``None`` lists every kind.
+        background (int | Iterable[int] | None): As in ``find_objects``.
+
+    Returns:
+        str: Lines ``<label>: colours [..] box (x0,y0)-(x1,y1) size N
+            <movable|static> <orientation>`` followed by ``relation(a, b)``
+            lines (symmetric relations once).
+    """
+    import numpy as np
+    if grid is None:
+        grid = inputs["latest_frame"]
+    sc = scene(grid, tracker, background=background)
+    ids, names, objs, A = sc["ids"], sc["names"], sc["objects"], sc["attributes"]
+    lines = []
+    for k, i in enumerate(ids):
+        o = objs[i]
+        x0, y0, x1, y1 = o["bbox"]
+        lines.append(f"{names[i]}: colours {o['colors']} box ({x0},{y0})-({x1},{y1}) size {o['size']} "
+                     f"{'movable' if A['movable'][k] else 'static'} {A['orientation'][k]}")
+    kinds = list(sc["relations"]) if relations is None else [r for r in relations if r in sc["relations"]]
+    symmetric = {"contact", "overlap", "same_shape", "same_color", "same_orientation", "aligned_row", "aligned_col", "rot180"}
+    for name in kinds:
+        m = sc["relations"][name]
+        pairs = np.argwhere(np.triu(m, 1) if name in symmetric else m)
+        for a, b in pairs[:40]:
+            lines.append(f"{name}({names[ids[a]]}, {names[ids[b]]})")
+        if len(pairs) > 40:
+            lines.append(f"... {len(pairs) - 40} more {name}")
+    return "\n".join(lines)
 
 
 @primitive(status="locked")
