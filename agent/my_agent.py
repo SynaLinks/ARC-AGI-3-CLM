@@ -1332,7 +1332,7 @@ def shape_signature(mask):
 
     Returns:
         tuple[str, str]: ``(shape_key, orientation)``: ``shape_key`` is
-            ``"<h>x<w>:<hex>"`` of the lexicographically smallest of the 8
+            ``"<h>x<w>:<8 hex digits>"``, a hash of the lexicographically smallest of the 8
             rotations/flips (two masks with the same key are the same shape,
             possibly turned or mirrored), ``orientation`` the transform that
             turns that canonical shape into ``mask``. Symmetric shapes have
@@ -1347,8 +1347,9 @@ def shape_signature(mask):
         key = (v.shape, np.packbits(v).tobytes())
         if best is None or key < best[0]:
             best = (key, i)
+    import hashlib
     (h, w), canon = best[0]
-    return f"{h}x{w}:{canon.hex()}", names[inverse[best[1]]]
+    return f"{h}x{w}:{hashlib.blake2b(canon, digest_size=4).hexdigest()}", names[inverse[best[1]]]
 
 
 @primitive(status="locked")
