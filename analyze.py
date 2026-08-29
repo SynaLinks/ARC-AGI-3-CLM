@@ -252,16 +252,25 @@ def analyze(plain, agent, blocks, replays=()):
     per_game = OrderedDict()
     for g in summary["games"]:
         per_game[g] = {"game": g, "actions": 0, "levels": 0, "first_level": None,
-                       "minutes": 0.0, "state": None, "investigations": 0, "snippets": 0, "errors": 0}
+                       "minutes": 0.0, "state": None, "investigations": 0, "snippets": 0, "errors": 0,
+                       "explore_actions": 0, "explore_levels": 0, "replay": False}
     for e in agent:
         row = per_game.get(e.get("game"))
         if row is None:
             continue
         if e.get("state"):
             row["state"] = e["state"]
+        if "FULL RESET" in e["message"]:
+            # explore-then-replay: the scored play starts here
+            row["explore_actions"], row["explore_levels"] = row["actions"], row["levels"]
+            row["actions"], row["levels"], row["first_level"], row["replay"] = 0, 0, None, True
+            continue
         if e["kind"] == "play":
             row["actions"] += 1
         elif e["kind"] == "level":
+            m = re.search(r"levels (\d+) -> (\d+)", e["message"])
+            if m and int(m.group(2)) < int(m.group(1)):
+                continue  # a reset, not a clear
             row["levels"] += 1
             if row["first_level"] is None:
                 row["first_level"] = row["actions"]
@@ -277,7 +286,9 @@ def analyze(plain, agent, blocks, replays=()):
     for r in summary["final_summary"]:
         row = per_game.get(r["game"])
         if row:
-            row["state"], row["levels"], row["actions"] = r["state"], r["levels"], r["actions"]
+            row["state"], row["levels"] = r["state"], r["levels"]
+            if not row["replay"]:
+                row["actions"] = r["actions"]
     for g, row in per_game.items():
         evs = [e for e in agent if e.get("game") == g]
         row["last_event"] = evs[-1]["time"] if evs else None
