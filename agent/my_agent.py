@@ -23,6 +23,7 @@ import logging
 import os
 import random
 import time
+import numpy as np
 import warnings
 from typing import Any, List, Optional
 
@@ -349,6 +350,7 @@ Only the ids in `inputs["available_actions"]` are playable now.
 - Coordinates come from code, never from reading a render: use `find_objects`, `np.nonzero`, `np.argwhere` or `diff_grid` to get x/y and bboxes. Counting characters in a `render_grid` row to find a column is slow and error-prone; a render is only for a quick look at a region you have already located numerically.
 - The first level of a game is the easiest one, don't over complicate it. Once you understand the game mechanics
 and verified them with `verify_world_model` commit a final plan to finish the level.
+- The history starts with an EXPLORATION play: a few hundred curiosity-driven actions played without you, with level resets (`id` 0) whenever the game was lost, sometimes clearing levels by chance; then a FULL RESET (two `id` 0 in a row, `levels_completed` back to 0) started the play you are in now, the scored one, from level 1. Every recorded transition is evidence: verify your rules against all of them, and if the exploration cleared a level, its win frame is the ground truth for `is_won`.
 - Frames are plain dicts, always read through `inputs`: `inputs["frames"]` (oldest first), `inputs["latest_frame"]`, `inputs["available_actions"]`. There is no bare `frames` or `latest_frame` name. A frame's `"frame"` field is a LIST of sub-frames (shape `(n, 64, 64)`), never a grid: the current grid is `frame["frame"][-1]`. Several sub-frames mean an ANIMATION, nothing more: a level clear plays one, but so does a death, a failed attempt or a level restart. The only win signals are `levels_completed` going up or `state == "WIN"`; on such a frame the grid the level was cleared on is `frame["frame"][0]`. An animation after which `levels_completed` is unchanged and the level is presented again from its start is a LOSS or a restart: the sequence you played was wrong, never conclude that the fields are unreliable. A frame dict looks like \
 `{{"frame": [<64x64 grid>, ...], "state": "NOT_FINISHED", "levels_completed": 0, "action_input": {{"id": 3, "data": {{}}}}, "available_actions": [1, 2, 3, 4]}}`; \
 `action_input` is the action that PRODUCED the frame (`id` 0 is RESET, ACTION6 carries `x`/`y` in `data`). \
@@ -3170,7 +3172,13 @@ class MyAgent(Agent):
     """ARC-AGI-3 agent that asks the CLM for plans and plays them."""
 
     # Upper bound on actions per game; the framework also enforces global limits.
-    MAX_ACTIONS = 80
+    # Explore-then-replay: play 1 is an LLM-free curiosity exploration (all
+    # frames kept), then a full reset opens play 2, the scored one, where the
+    # usual investigate/plan loop runs with REPLAY_ACTIONS actions.
+    EXPLORE_ACTIONS = int(os.getenv("EXPLORE_ACTIONS", "200"))
+    EXPLORE_SECONDS = float(os.getenv("EXPLORE_SECONDS", "600"))
+    REPLAY_ACTIONS = 80
+    MAX_ACTIONS = EXPLORE_ACTIONS + 20 + REPLAY_ACTIONS
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -3187,6 +3195,14 @@ class MyAgent(Agent):
         tag = re.sub(r"\W+", "_", str(self.game_id)).strip("_").lower()
         self.language_model = synalinks.LanguageModel(model=model, api_base=api_base, name=f"lm_{tag}")
         self.plan: List[dict] = []
+        self.phase = "explore" if self.EXPLORE_ACTIONS > 0 else "replay"
+        self.explore_t0: float | None = None
+        self.explore_actions = 0
+        self.replay_start_step: int | None = None
+        self.seen_rel: set = set()
+        self.seen_box: set = set()
+        self.explore_stats: dict = {}
+        self.explore_last_key = None
         self.last_frame = None
         self.levels = 0
         self.actions_at: dict[int, tuple[int, dict]] = {}
@@ -3307,6 +3323,99 @@ class MyAgent(Agent):
             moves.append({"id": action_id, "data": dict(planned.get("data") or {})})
         return moves
 
+    def signature(self, grid) -> tuple:
+        """Id-free abstract signature of a grid: the set of core relations
+        between (colours, shape) descriptors, and the set of object placements."""
+        g = np.asarray(grid)
+        tracker = {"tracks": [], "per_step": [], "params": {"background": None, "connectivity": 8, "roi": None}}
+        sc = scene(g, tracker)
+        desc = {i: (tuple(o["colors"]), o["shape_key"]) for i, o in sc["objects"].items()}
+        rel = set()
+        for name in ("contact", "inside", "overlap", "same_shape", "aligned_row", "aligned_col"):
+            m = sc["relations"].get(name)
+            if m is None:
+                continue
+            for a, b in zip(*np.nonzero(m)):
+                rel.add((name, desc[sc["ids"][a]], desc[sc["ids"][b]]))
+        boxes = frozenset((desc[i], tuple(o["bbox"])) for i, o in sc["objects"].items())
+        return frozenset(rel), boxes
+
+    def since_start(self, frames: list[FrameData]) -> int:
+        """Actions played since the last RESET (0 = fresh level start)."""
+        n = 0
+        for i in range(len(frames) - 1, -1, -1):
+            if self.actions_at.get(i, (0, {}))[0] == 0:
+                break
+            n += 1
+        return n
+
+    def explore_step(self, frames: list[FrameData], latest_frame: FrameData) -> GameAction:
+        """Play 1: curiosity-driven exploration without the LLM. Actions are
+        chosen by a bandit over action kinds (a move id, or a click on an
+        object of a given colour/shape) rewarded by the novelty of the
+        resulting abstract state; on budget, a full reset opens play 2."""
+        step = len(frames)
+        if self.explore_t0 is None:
+            self.explore_t0 = time.monotonic()
+            LOG.info("explore start step=%d budget=%d actions / %.0fs", step, self.EXPLORE_ACTIONS, self.EXPLORE_SECONDS)
+        grid = np.asarray(latest_frame.frame[-1])
+        try:
+            rel, box = self.signature(grid)
+        except Exception as exc:
+            LOG.info("explore signature failed: %s: %s", type(exc).__name__, exc)
+            rel, box = (frozenset({("grid", grid.tobytes())}), frozenset())
+        novelty = 1.0 if rel not in self.seen_rel else (0.5 if box not in self.seen_box else 0.0)
+        self.seen_rel.add(rel)
+        self.seen_box.add(box)
+        if self.explore_last_key is not None:
+            st = self.explore_stats.setdefault(self.explore_last_key, [0, 0.0])
+            st[0] += 1
+            st[1] += novelty
+        elapsed = time.monotonic() - self.explore_t0
+        if self.explore_actions >= self.EXPLORE_ACTIONS or elapsed >= self.EXPLORE_SECONDS:
+            since = self.since_start(frames)
+            action = GameAction.RESET
+            if since > 0:
+                LOG.info("explore done step=%d actions=%d %.0fs relations=%d placements=%d -> RESET (level) then RESET (full)",
+                         step, self.explore_actions, elapsed, len(self.seen_rel), len(self.seen_box))
+                action.reasoning = "explore done: level reset before the full reset"
+            else:
+                LOG.info("FULL RESET step=%d -> play 2 (replay) starts; %d frames of history kept", step, len(frames) + 1)
+                action.reasoning = "full reset: replay play"
+                self.phase = "replay"
+                self.replay_start_step = step + 1
+                self.plan.clear()
+            self.explore_last_key = None
+            self.actions_at[len(frames)] = (0, {})
+            return action
+        available = [a for a in ACTIONS if not latest_frame.available_actions or a in latest_frame.available_actions] or list(ACTIONS)
+        candidates = []
+        for a in available:
+            if a == 6:
+                targets = [(x, y) for _, x, y in plan_click_targets(grid)]
+                random.shuffle(targets)
+                for x, y in targets[:12] + [(random.randrange(64), random.randrange(64)) for _ in range(3)]:
+                    candidates.append((6, {"x": int(x), "y": int(y)}, ("click", int(grid[y, x]))))
+            else:
+                candidates.append((a, {}, ("move", a)))
+        total = sum(n for n, _ in self.explore_stats.values()) + 1
+        def ucb(key):
+            n, sc = self.explore_stats.get(key, [0, 0.0])
+            return (sc / n if n else 1.0) + 0.7 * float(np.sqrt(np.log(total + 1) / (n + 1))) + random.random() * 1e-3
+        a, data, key = max(candidates, key=lambda c: ucb(c[2]))
+        action = GameAction.from_id(a)
+        if action.is_complex():
+            action.set_data(data)
+        action.reasoning = f"explore: {key}"
+        self.explore_last_key = key
+        self.explore_actions += 1
+        self.actions_at[len(frames)] = (int(action.value), dict(data))
+        if self.explore_actions % 10 == 1 or self.explore_actions == self.EXPLORE_ACTIONS:
+            LOG.info("explore step=%d action #%d %s%s novelty_of_last=%.1f relations=%d placements=%d levels=%d",
+                     step, self.explore_actions, action.name, f"@{data.get('x')},{data.get('y')}" if data else "",
+                     novelty, len(self.seen_rel), len(self.seen_box), latest_frame.levels_completed)
+        return action
+
     def choose_action(
         self, frames: list[FrameData], latest_frame: FrameData
     ) -> GameAction:
@@ -3321,6 +3430,11 @@ class MyAgent(Agent):
             action.reasoning = "reset: starting the level"
             self.actions_at[len(frames)] = (int(action.value), {})
             return action
+
+        if self.phase == "explore" and latest_frame.frame:
+            self.levels = latest_frame.levels_completed
+            self.last_frame = latest_frame.frame
+            return self.explore_step(frames, latest_frame)
 
         # Discard stale plans when a level advances or the last action did not
         # change the frame.
