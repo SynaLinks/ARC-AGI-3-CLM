@@ -266,7 +266,7 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 
 - render_grid, diff_grid, describe_grid, find_objects, background_colors: inspect a grid or a region of it
 - explain_frames: summarize the recorded steps
-- track_objects, scene, scene_diff: the abstract world model next to the pixel one. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
+- track_objects, scene, scene_diff, name_objects: the abstract world model next to the pixel one. Name the objects once (`name_objects({{"block": 2, "cavity": 7}})`, name -> track id, keep the mapping in MEMORY.md) and every relational text uses your names. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures (each with `relations`: which object is misplaced, which contact or alignment the rules got wrong); timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra); with no predicted win it probes toward states that create a new relation between objects (a first contact, an alignment, a shape match)
@@ -1484,7 +1484,8 @@ def scene(grid, tracker=None, background=None, connectivity=8, roi=None):
 
     Returns:
         dict: ``ids`` (object ids present; units of no known track get new
-            ids after the tracker's), ``objects`` ``{id: object}`` with
+            ids after the tracker's), ``names`` ``{id: label}`` (the name
+            from ``name_objects`` or ``#id``), ``objects`` ``{id: object}`` with
             ``colors``, ``cells``, ``size``, ``bbox``, ``mask`` (full-grid
             boolean), ``centroid``, ``shape_key``, ``orientation``, ``units``
             (track ids); ``relations`` ``{name: bool array (N, N)}``, row =
@@ -1587,7 +1588,53 @@ def scene(grid, tracker=None, background=None, connectivity=8, roi=None):
         "square": width == height,
         "movable": np.array([any(by_id.get(t, {}).get("moved", False) for t in o["units"]) for o in objs]),
     }
-    return {"ids": ids, "objects": objects, "relations": rel, "attributes": attributes}
+    return {"ids": ids, "names": {i: object_label(i) for i in ids}, "objects": objects,
+            "relations": rel, "attributes": attributes}
+
+
+@primitive(status="locked")
+def name_objects(names=None):
+    """Give tracked objects names; every relational text then uses them.
+
+    The tracker identifies objects by id (``#2``); you think in "block",
+    "cavity", "slot_3". Record the mapping once and ``scene``,
+    ``scene_diff``, ``verify_world_model`` failures and ``simulate_plan``
+    steps print ``block`` instead of ``#2``. The mapping lives in the
+    sandbox and persists across snippets of this run; write it into
+    ``/MEMORY.md`` too, so the next run can restore it.
+
+    Args:
+        names (dict | None): ``{"name": track_id, ...}`` to add or update
+            (a name given to a new id moves; ``None`` value removes the
+            name). ``None`` only returns the current mapping.
+
+    Returns:
+        dict: The current mapping ``{"name": track_id}``.
+    """
+    registry = globals().setdefault("OBJECT_NAMES", {})
+    for name, tid in (names or {}).items():
+        if tid is None:
+            registry.pop(str(name), None)
+        else:
+            registry[str(name)] = int(tid)
+    return dict(registry)
+
+
+@primitive(status="locked")
+def object_label(track_id):
+    """The name given to a track id by ``name_objects``, else ``#<id>``.
+
+    Args:
+        track_id (int): Track id.
+
+    Returns:
+        str: The label used in relational texts.
+    """
+    registry = globals().get("OBJECT_NAMES") or {}
+    for name, tid in registry.items():
+        if tid == int(track_id):
+            return name
+    return f"#{int(track_id)}"
 
 
 @primitive(status="locked")
@@ -1640,23 +1687,24 @@ def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi
             added.append((name, common[r], common[c]))
         for r, c in zip(*np.nonzero(ra & ~rb)):
             removed.append((name, common[r], common[c]))
+    L = object_label
     parts = []
     if moved:
-        parts.append("moved " + ", ".join(f"#{i} by ({dx},{dy})" for i, (dx, dy) in moved.items()))
+        parts.append("moved " + ", ".join(f"{L(i)} by ({dx},{dy})" for i, (dx, dy) in moved.items()))
     if recolored:
-        parts.append("recolored " + ", ".join(f"#{i} {a_}->{b_}" for i, (a_, b_) in recolored.items()))
+        parts.append("recolored " + ", ".join(f"{L(i)} {a_}->{b_}" for i, (a_, b_) in recolored.items()))
     if resized:
-        parts.append("resized " + ", ".join(f"#{i} {a_}->{b_} cells" for i, (a_, b_) in resized.items()))
+        parts.append("resized " + ", ".join(f"{L(i)} {a_}->{b_} cells" for i, (a_, b_) in resized.items()))
     if reshaped:
-        parts.append("reshaped " + ", ".join(f"#{i}" for i in reshaped))
+        parts.append("reshaped " + ", ".join(L(i) for i in reshaped))
     if ids_b - ids_a:
-        parts.append("appeared " + ", ".join(f"#{i}" for i in sorted(ids_b - ids_a)))
+        parts.append("appeared " + ", ".join(L(i) for i in sorted(ids_b - ids_a)))
     if ids_a - ids_b:
-        parts.append("vanished " + ", ".join(f"#{i}" for i in sorted(ids_a - ids_b)))
+        parts.append("vanished " + ", ".join(L(i) for i in sorted(ids_a - ids_b)))
     if added:
-        parts.append("now " + ", ".join(f"{n}(#{i},#{j})" for n, i, j in added[:8]) + (" ..." if len(added) > 8 else ""))
+        parts.append("now " + ", ".join(f"{n}({L(i)},{L(j)})" for n, i, j in added[:8]) + (" ..." if len(added) > 8 else ""))
     if removed:
-        parts.append("no longer " + ", ".join(f"{n}(#{i},#{j})" for n, i, j in removed[:8]) + (" ..." if len(removed) > 8 else ""))
+        parts.append("no longer " + ", ".join(f"{n}({L(i)},{L(j)})" for n, i, j in removed[:8]) + (" ..." if len(removed) > 8 else ""))
     return {"moved": moved, "resized": resized, "reshaped": reshaped, "recolored": recolored,
             "appeared": sorted(ids_b - ids_a), "vanished": sorted(ids_a - ids_b),
             "relations_added": added, "relations_removed": removed,
