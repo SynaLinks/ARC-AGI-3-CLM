@@ -1383,8 +1383,9 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
 
     Returns:
         dict: ``tracks``: list indexed by track id of ``{"id", "colors",
-            "shape_key", "size", "centroid", "first_step", "last_step",
-            "alive", "moved", "group"}`` (``moved``: ever changed position
+            "shape_key", "size", "centroid", "bbox" (last seen),
+            "first_step", "last_step", "alive", "moved", "movable" (same),
+            "group"}`` (``moved``: ever changed position
             between frames; ``group``: the object id, see above);
             ``per_step``: one ``{track_id: {"bbox", "centroid", "size"}}``
             per frame (compact: printing the result is safe); ``params``:
@@ -1424,16 +1425,18 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
             if tid is None:
                 tid = len(tracks)
                 tracks.append({"id": tid, "colors": obj["colors"], "shape_key": obj["shape_key"],
-                               "size": obj["size"], "centroid": obj["centroid"], "first_step": step,
-                               "last_step": step, "alive": True, "moved": False, "group": tid})
+                               "size": obj["size"], "centroid": obj["centroid"], "bbox": obj["bbox"],
+                               "first_step": step, "last_step": step, "alive": True,
+                               "moved": False, "movable": False, "group": tid})
                 parent.append(tid)
             else:
                 t = tracks[tid]
                 d = (round(obj["centroid"][0] - t["centroid"][0], 2), round(obj["centroid"][1] - t["centroid"][1], 2))
                 if d != (0.0, 0.0):
-                    t["moved"] = True
+                    t["moved"] = t["movable"] = True
                     shifts[tid] = d
-                t.update(centroid=obj["centroid"], size=obj["size"], shape_key=obj["shape_key"], colors=obj["colors"], last_step=step, alive=True)
+                t.update(centroid=obj["centroid"], size=obj["size"], bbox=obj["bbox"], shape_key=obj["shape_key"],
+                         colors=obj["colors"], last_step=step, alive=True)
             placed[tid] = obj
         for t in tracks:
             if t["id"] not in placed:
