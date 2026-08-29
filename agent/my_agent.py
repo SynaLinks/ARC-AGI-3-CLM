@@ -266,6 +266,7 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 
 - render_grid, diff_grid, describe_grid, find_objects, background_colors: inspect a grid or a region of it
 - explain_frames: summarize the recorded steps
+- track_objects, scene, scene_diff: the abstract world model next to the pixel one. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures; timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
@@ -1235,8 +1236,411 @@ def background_colors(grid, roi=None, min_share=0.2, edge_share=0.05):
     return result
 
 
+D4_NAMES = ("id", "rot90", "rot180", "rot270", "flip_h", "flip_v", "transpose", "anti_transpose")
+
+
 @primitive(status="locked")
-def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, color=None):
+def d4_apply(mask, name):
+    """Apply one of the 8 rotations/flips to a 2-D array.
+
+    Args:
+        mask (array-like): Two-dimensional array.
+        name (str): ``id``, ``rot90``, ``rot180``, ``rot270`` (counter-
+            clockwise, as ``np.rot90``), ``flip_h``, ``flip_v``,
+            ``transpose`` or ``anti_transpose``.
+
+    Returns:
+        np.ndarray: The transformed array.
+    """
+    import numpy as np
+    m = np.asarray(mask)
+    return {
+        "id": m, "rot90": np.rot90(m, 1), "rot180": np.rot90(m, 2), "rot270": np.rot90(m, 3),
+        "flip_h": np.fliplr(m), "flip_v": np.flipud(m), "transpose": m.T,
+        "anti_transpose": np.rot90(m, 2).T,
+    }[name]
+
+
+@primitive(status="locked")
+def d4_table():
+    """Composition table of the 8 rotations/flips.
+
+    Returns:
+        tuple: ``(names, compose, inverse)``: ``names`` the 8 transform
+            names in index order, ``compose[a, b]`` the index of "apply
+            ``b`` then ``a``", ``inverse[a]`` the index of the inverse of
+            ``a``. Computed on a small asymmetric array, so it is exact.
+    """
+    import numpy as np
+    names = ("id", "rot90", "rot180", "rot270", "flip_h", "flip_v", "transpose", "anti_transpose")
+    probe = np.arange(6).reshape(2, 3)
+    images = [d4_apply(probe, n) for n in names]
+    def index_of(arr):
+        for i, im in enumerate(images):
+            if im.shape == arr.shape and np.array_equal(im, arr):
+                return i
+        raise ValueError("not a D4 image")
+    compose = np.array([[index_of(d4_apply(d4_apply(probe, names[b]), names[a])) for b in range(8)] for a in range(8)])
+    inverse = np.array([int(np.nonzero(compose[a] == 0)[0][0]) for a in range(8)])
+    return names, compose, inverse
+
+
+@primitive(status="locked")
+def shape_signature(mask):
+    """Name a boolean mask's shape up to rotation and flip.
+
+    Args:
+        mask (array-like): Two-dimensional boolean mask (an object's
+            ``mask``).
+
+    Returns:
+        tuple[str, str]: ``(shape_key, orientation)``: ``shape_key`` is
+            ``"<h>x<w>:<hex>"`` of the lexicographically smallest of the 8
+            rotations/flips (two masks with the same key are the same shape,
+            possibly turned or mirrored), ``orientation`` the transform that
+            turns that canonical shape into ``mask``. Symmetric shapes have
+            several valid orientations; the first in D4 order is returned.
+    """
+    import numpy as np
+    m = np.asarray(mask, dtype=bool)
+    names, compose, inverse = d4_table()
+    best = None
+    for i, name in enumerate(names):
+        v = d4_apply(m, name)               # v = name(m)  =>  m = inverse(name)(v)
+        key = (v.shape, np.packbits(v).tobytes())
+        if best is None or key < best[0]:
+            best = (key, i)
+    (h, w), canon = best[0]
+    return f"{h}x{w}:{canon.hex()}", names[inverse[best[1]]]
+
+
+@primitive(status="locked")
+def track_objects(frames=None, latest_frame=None, background=None, connectivity=8, roi=None, max_jump=24.0):
+    """Give the objects of a history stable identities across frames.
+
+    Units are colour-connected components (``find_objects``), which never
+    fuse when things touch. Frame after frame, each unit is matched to a
+    live track of the same colour and shape by nearest centroid (a linear
+    assignment); an unmatched unit opens a new track, an unmatched track is
+    closed. An OBJECT is a cluster of touching units (a two-colour sprite,
+    a glyph on its tile), split wherever the history shows two units
+    moving independently (one moves while the other stays, or by different
+    offsets): a car never fuses with the wall it touches. Each track's
+    ``group`` is the id of its object (the smallest track id in it); group
+    ids are the row and column order of every relation tensor built by
+    ``scene``, so scenes of different grids can be compared.
+
+    Args:
+        frames (list[dict] | None): Frame history, oldest first; defaults
+            to ``inputs["frames"]``.
+        latest_frame (dict | None): Appended when not already last.
+        background (int | Iterable[int] | None): As in ``find_objects``.
+        connectivity (int): As in ``find_objects``; default 8.
+        roi (tuple | None): As in ``find_objects``.
+        max_jump (float): Largest centroid move (cells) still accepted as
+            the same object between consecutive frames.
+
+    Returns:
+        dict: ``tracks``: list indexed by track id of ``{"id", "colors",
+            "shape_key", "size", "centroid", "first_step", "last_step",
+            "alive", "moved", "group"}`` (``moved``: ever changed position
+            between frames; ``group``: the object id, see above);
+            ``per_step``: one ``{track_id: unit}`` per frame; ``params``:
+            the detection arguments, reused by ``scene``.
+    """
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+    if frames is None:
+        frames = inputs["frames"]
+    frames = list(frames)
+    if latest_frame is not None and (not frames or frames[-1] is not latest_frame):
+        frames.append(latest_frame)
+    grids = [np.asarray(f["frame"][-1]) for f in frames if f.get("frame")]
+    if background is None and grids:
+        background = background_colors(grids[0])
+    params = {"background": background, "connectivity": connectivity, "roi": roi}
+    from scipy import ndimage
+    tracks, per_step, parent = [], [], []
+    conflict = np.zeros((0, 0), dtype=bool)   # units seen moving independently
+    touched = np.zeros((0, 0), dtype=bool)    # units seen touching
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for step, grid in enumerate(grids):
+        objects = find_objects(grid, **params)
+        assigned = assign_tracks(objects, tracks, max_jump)
+        placed, shifts = {}, {}
+        for obj, tid in zip(objects, assigned):
+            if tid is None:
+                tid = len(tracks)
+                tracks.append({"id": tid, "colors": obj["colors"], "shape_key": obj["shape_key"],
+                               "size": obj["size"], "centroid": obj["centroid"], "first_step": step,
+                               "last_step": step, "alive": True, "moved": False, "group": tid})
+                parent.append(tid)
+            else:
+                t = tracks[tid]
+                d = (round(obj["centroid"][0] - t["centroid"][0], 2), round(obj["centroid"][1] - t["centroid"][1], 2))
+                if d != (0.0, 0.0):
+                    t["moved"] = True
+                    shifts[tid] = d
+                t.update(centroid=obj["centroid"], size=obj["size"], last_step=step, alive=True)
+            placed[tid] = obj
+        for t in tracks:
+            if t["id"] not in placed:
+                t["alive"] = False
+        # which units touch in this frame, and which moved differently
+        ids = sorted(placed)
+        if len(ids) > 1:
+            h, w = grid.shape
+            masks = np.zeros((len(ids), h, w), dtype=bool)
+            for k, tid in enumerate(ids):
+                bx0, by0, bx1, by1 = placed[tid]["bbox"]
+                masks[k, by0:by1 + 1, bx0:bx1 + 1] = placed[tid]["mask"]
+            touch = (ndimage.binary_dilation(masks, structure=np.ones((1, 3, 3), dtype=bool)).reshape(len(ids), -1)
+                     @ masks.reshape(len(ids), -1).T) > 0
+            prev_alive = np.array([tracks[tid]["first_step"] < step for tid in ids])
+            move = np.array([shifts.get(tid, (0.0, 0.0)) for tid in ids], dtype=float)
+            differ = (np.abs(move[:, None, :] - move[None, :, :]).sum(axis=2) > 0) & prev_alive[:, None] & prev_alive[None, :]
+            big = len(tracks)
+            if conflict.shape[0] < big:
+                grown = np.zeros((big, big), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
+                grown = np.zeros((big, big), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
+            idx = np.array(ids)
+            conflict[np.ix_(idx, idx)] |= differ
+            touched[np.ix_(idx, idx)] |= touch
+        per_step.append(placed)
+    n = len(tracks)
+    if conflict.shape[0] < n:
+        grown = np.zeros((n, n), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
+        grown = np.zeros((n, n), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
+    for a, b in zip(*np.nonzero(np.triu(touched & ~conflict, 1))):
+        ra, rb = root(int(a)), root(int(b))
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    for t in tracks:
+        t["group"] = root(t["id"])
+    return {"tracks": tracks, "per_step": per_step, "params": params}
+
+
+@primitive(status="locked")
+def assign_tracks(objects, tracks, max_jump=24.0):
+    """Match detected objects to live tracks (same colours and shape,
+    nearest centroid, one-to-one). Used by ``track_objects`` and ``scene``.
+
+    Args:
+        objects (list[dict]): ``find_objects(..., merge=True)`` output.
+        tracks (list[dict]): ``track_objects``'s ``tracks``.
+        max_jump (float): Largest accepted centroid distance.
+
+    Returns:
+        list[int | None]: For each object its track id, or None.
+    """
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+    live = [t for t in tracks if t["alive"]]
+    if not objects or not live:
+        return [None] * len(objects)
+    oc = np.array([o["centroid"] for o in objects], dtype=float)
+    tc = np.array([t["centroid"] for t in live], dtype=float)
+    dist = np.hypot(oc[:, None, 0] - tc[None, :, 0], oc[:, None, 1] - tc[None, :, 1])
+    same = np.array([[o["shape_key"] == t["shape_key"] and o["colors"] == t["colors"] for t in live] for o in objects])
+    cost = np.where(same, dist, 1e6)
+    rows, cols = linear_sum_assignment(cost)
+    out = [None] * len(objects)
+    for r, c in zip(rows, cols):
+        if cost[r, c] <= max_jump:
+            out[r] = live[c]["id"]
+    return out
+
+
+@primitive(status="locked")
+def scene(grid, tracker=None, background=None, connectivity=8, roi=None):
+    """Objects of a grid, placed in a tracker's id space, and their relations.
+
+    The abstract state next to the pixel one: which object is where, and
+    the core relations between them as one boolean matrix each, rows and
+    columns in object-id order so scenes of different grids (recorded or
+    predicted) line up cell for cell. Objects are the tracker's groups:
+    touching colour units that were never seen moving independently (a
+    two-colour sprite is one object, a car and the wall it touches are two).
+
+    Args:
+        grid (array-like | dict): A grid, or a frame dict (its last grid).
+        tracker (dict | None): ``track_objects`` output; None runs it on
+            ``inputs`` (the recorded history).
+        background, connectivity, roi: As in ``find_objects``; default to
+            the tracker's.
+
+    Returns:
+        dict: ``ids`` (object ids present; units of no known track get new
+            ids after the tracker's), ``objects`` ``{id: object}`` with
+            ``colors``, ``cells``, ``size``, ``bbox``, ``mask`` (full-grid
+            boolean), ``centroid``, ``shape_key``, ``orientation``, ``units``
+            (track ids); ``relations`` ``{name: bool array (N, N)}``, row =
+            subject: ``contact`` (touching, 8-neighbourhood, not
+            overlapping), ``overlap``, ``inside`` (i's box within j's),
+            ``above``/``below``/``left``/``right`` (boxes disjoint along that
+            axis), ``aligned_row``/``aligned_col`` (box ranges overlap on y /
+            on x), ``same_color``, ``same_shape``, and, where ``same_shape``:
+            ``same_orientation``, ``rot90``, ``rot180``, ``rot270``,
+            ``flip_h``, ``flip_v``, ``transpose``, ``anti_transpose`` (the
+            transform turning i into j; symmetric shapes report the first
+            valid one); ``attributes`` ``{name: array (N,)}``:
+            ``orientation`` (D4 name), ``horizontal``, ``vertical``,
+            ``square`` (box aspect), ``movable`` (any unit of the object
+            ever moved in the history).
+    """
+    import numpy as np
+    from scipy import ndimage
+    if isinstance(grid, dict):
+        grid = grid["frame"][-1]
+    grid = np.asarray(grid)
+    if tracker is None:
+        tracker = track_objects(background=background, connectivity=connectivity, roi=roi)
+    params = dict(tracker.get("params") or {})
+    if background is not None:
+        params["background"] = background
+    units = find_objects(grid, **params)
+    tracks = tracker["tracks"]
+    assigned = assign_tracks(units, [dict(t, alive=True) for t in tracks], max_jump=1e9)
+    by_id = {t["id"]: t for t in tracks}
+    next_id = len(tracks)
+    members = {}
+    for unit, tid in zip(units, assigned):
+        if tid is None:
+            tid, next_id = next_id, next_id + 1
+            gid = tid
+        else:
+            gid = by_id[tid]["group"]
+        members.setdefault(gid, []).append((tid, unit))
+    ids = sorted(members)
+    h, w = grid.shape
+    n = len(ids)
+    if n == 0:
+        return {"ids": ids, "objects": {}, "relations": {}, "attributes": {}}
+    masks = np.zeros((n, h, w), dtype=bool)
+    objects = {}
+    for k, gid in enumerate(ids):
+        for tid, unit in members[gid]:
+            bx0, by0, bx1, by1 = unit["bbox"]
+            masks[k, by0:by1 + 1, bx0:bx1 + 1] |= unit["mask"]
+        ys, xs = np.nonzero(masks[k])
+        bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+        local = masks[k, bbox[1]:bbox[3] + 1, bbox[0]:bbox[2] + 1]
+        shape_key, orientation = shape_signature(local)
+        objects[gid] = {
+            "colors": sorted({c for _, u in members[gid] for c in u["colors"]}),
+            "cells": [(int(x), int(y)) for y, x in zip(ys, xs)],
+            "size": int(masks[k].sum()),
+            "bbox": bbox,
+            "mask": masks[k],
+            "centroid": (float(xs.mean()), float(ys.mean())),
+            "shape_key": shape_key,
+            "orientation": orientation,
+            "units": [tid for tid, _ in members[gid]],
+        }
+    objs = [objects[i] for i in ids]
+    box = np.array([o["bbox"] for o in objs], dtype=int)
+    x0, y0, x1, y1 = box.T
+    flat = masks.reshape(n, -1)
+    overlap = (flat @ flat.T) > 0
+    dilated = ndimage.binary_dilation(masks, structure=np.ones((1, 3, 3), dtype=bool)).reshape(n, -1)
+    touch = (dilated @ flat.T) > 0
+    eye = np.eye(n, dtype=bool)
+    rel = {}
+    rel["overlap"] = overlap & ~eye
+    rel["contact"] = touch & ~overlap & ~eye
+    rel["inside"] = ((x0[:, None] >= x0[None, :]) & (x1[:, None] <= x1[None, :]) &
+                     (y0[:, None] >= y0[None, :]) & (y1[:, None] <= y1[None, :]) & ~eye)
+    rel["left"] = x1[:, None] < x0[None, :]
+    rel["right"] = x0[:, None] > x1[None, :]
+    rel["above"] = y1[:, None] < y0[None, :]
+    rel["below"] = y0[:, None] > y1[None, :]
+    rel["aligned_row"] = (y0[:, None] <= y1[None, :]) & (y0[None, :] <= y1[:, None]) & ~eye
+    rel["aligned_col"] = (x0[:, None] <= x1[None, :]) & (x0[None, :] <= x1[:, None]) & ~eye
+    colours = np.array([",".join(map(str, o["colors"])) for o in objs])
+    shapes = np.array([o["shape_key"] for o in objs])
+    rel["same_color"] = (colours[:, None] == colours[None, :]) & ~eye
+    same_shape = (shapes[:, None] == shapes[None, :]) & ~eye
+    rel["same_shape"] = same_shape
+    names, compose, inverse = d4_table()
+    orient = np.array([names.index(o["orientation"]) for o in objs])
+    relative = compose[orient[None, :], inverse[orient][:, None]]        # j = T_j . T_i^-1 (i)
+    for k, name in enumerate(names):
+        rel["same_orientation" if name == "id" else name] = same_shape & (relative == k)
+    width, height = x1 - x0 + 1, y1 - y0 + 1
+    attributes = {
+        "orientation": np.array([o["orientation"] for o in objs]),
+        "horizontal": width > height,
+        "vertical": height > width,
+        "square": width == height,
+        "movable": np.array([any(by_id.get(t, {}).get("moved", False) for t in o["units"]) for o in objs]),
+    }
+    return {"ids": ids, "objects": objects, "relations": rel, "attributes": attributes}
+
+
+@primitive(status="locked")
+def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi=None):
+    """What changed between two grids, in objects and relations.
+
+    Args:
+        before (array-like | dict): Grid or frame before a transition.
+        after (array-like | dict): Grid or frame after it.
+        tracker, background, connectivity, roi: As in ``scene``.
+
+    Returns:
+        dict: ``moved`` ``{id: (dx, dy)}`` (centroid shift of objects in
+            both scenes), ``appeared`` and ``vanished`` (track ids),
+            ``relations_added`` and ``relations_removed`` as
+            ``[(relation, i, j), ...]`` over the objects present in both,
+            and ``text``, one line summarising all of it (``"no change"``
+            when nothing differs).
+    """
+    import numpy as np
+    if tracker is None:
+        tracker = track_objects(background=background, connectivity=connectivity, roi=roi)
+    a = scene(before, tracker, background, connectivity, roi)
+    b = scene(after, tracker, background, connectivity, roi)
+    ids_a, ids_b = set(a["ids"]), set(b["ids"])
+    common = sorted(ids_a & ids_b)
+    moved = {}
+    for i in common:
+        ca, cb = a["objects"][i]["centroid"], b["objects"][i]["centroid"]
+        d = (int(round(cb[0] - ca[0])), int(round(cb[1] - ca[1])))
+        if d != (0, 0):
+            moved[i] = d
+    ia = np.array([a["ids"].index(i) for i in common], dtype=int)
+    ib = np.array([b["ids"].index(i) for i in common], dtype=int)
+    added, removed = [], []
+    for name in a["relations"]:
+        ra = a["relations"][name][np.ix_(ia, ia)]
+        rb = b["relations"][name][np.ix_(ib, ib)]
+        for r, c in zip(*np.nonzero(rb & ~ra)):
+            added.append((name, common[r], common[c]))
+        for r, c in zip(*np.nonzero(ra & ~rb)):
+            removed.append((name, common[r], common[c]))
+    parts = []
+    if moved:
+        parts.append("moved " + ", ".join(f"#{i} by ({dx},{dy})" for i, (dx, dy) in moved.items()))
+    if ids_b - ids_a:
+        parts.append("appeared " + ", ".join(f"#{i}" for i in sorted(ids_b - ids_a)))
+    if ids_a - ids_b:
+        parts.append("vanished " + ", ".join(f"#{i}" for i in sorted(ids_a - ids_b)))
+    if added:
+        parts.append("now " + ", ".join(f"{n}(#{i},#{j})" for n, i, j in added[:8]) + (" ..." if len(added) > 8 else ""))
+    if removed:
+        parts.append("no longer " + ", ".join(f"{n}(#{i},#{j})" for n, i, j in removed[:8]) + (" ..." if len(removed) > 8 else ""))
+    return {"moved": moved, "appeared": sorted(ids_b - ids_a), "vanished": sorted(ids_a - ids_b),
+            "relations_added": added, "relations_removed": removed,
+            "text": "; ".join(parts) if parts else "no change"}
+
+
+@primitive(status="locked")
+def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, color=None, merge=False):
     """Extract colour-connected components from a grid.
 
     Args:
@@ -1257,12 +1661,21 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
             edge are clipped to it. Defaults to the whole grid.
         color (int | None): Shorthand for ``colors=[color]``: keep only
             components of this one colour.
+        merge (bool): ``True`` clusters touching non-background cells
+            regardless of colour, so a two-colour sprite or a glyph on its
+            tile is one object (``color`` is then its dominant colour and
+            ``colors`` lists all of them). ``False`` (default) keeps one
+            object per colour-connected component.
 
     Returns:
         list[dict]: Object dictionaries ordered by decreasing size. Each
             dictionary has ``color``, ``cells``, ``size``, inclusive ``bbox``,
-            local boolean ``mask``, ``centroid``, ``center``, and ``radius``,
-            all in full-grid coordinates even when ``roi`` is given.
+            local boolean ``mask``, ``centroid``, ``center``, ``radius``,
+            all in full-grid coordinates even when ``roi`` is given, plus
+            ``colors`` (sorted colour list), ``shape_key`` (the mask's
+            shape up to rotation and flip, see ``shape_signature``) and
+            ``orientation`` (the D4 transform from that canonical shape to
+            this one).
     """
     import numpy as np
     from scipy import ndimage
@@ -1283,18 +1696,26 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
         background = background_colors(grid)
     background = {int(background)} if np.isscalar(background) else {int(c) for c in background}
     structure = np.ones((3, 3), dtype=bool) if connectivity == 8 else None
+    keep = ~np.isin(grid, list(background))
+    if colors is not None:
+        keep &= np.isin(grid, [int(c) for c in colors])
+    if merge:
+        layers = [(None, keep)]
+    else:
+        layers = [(int(c), keep & (grid == c)) for c in np.unique(grid[keep])]
     objects = []
-    for colour in np.unique(grid):
-        if int(colour) in background or (colors is not None and colour not in colors):
-            continue
-        labels, count = ndimage.label(grid == colour, structure=structure)
+    for colour, layer in layers:
+        labels, count = ndimage.label(layer, structure=structure)
         for label, box in enumerate(ndimage.find_objects(labels), 1):
             mask = labels[box] == label
             ys, xs = np.nonzero(mask)
             bbox = (box[1].start + ox, box[0].start + oy,
                     box[1].stop - 1 + ox, box[0].stop - 1 + oy)
+            values, counts = np.unique(grid[box][mask], return_counts=True)
+            shape_key, orientation = shape_signature(mask)
             objects.append({
-                "color": int(colour),
+                "color": int(values[np.argmax(counts)]) if colour is None else colour,
+                "colors": [int(v) for v in values],
                 "cells": [(int(x), int(y)) for y, x in zip(ys + bbox[1], xs + bbox[0])],
                 "size": int(mask.sum()),
                 "bbox": bbox,
@@ -1302,6 +1723,8 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
                 "centroid": (float(xs.mean() + bbox[0]), float(ys.mean() + bbox[1])),
                 "center": ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2),
                 "radius": float(np.hypot(mask.shape[1], mask.shape[0]) / 2),
+                "shape_key": shape_key,
+                "orientation": orientation,
             })
     return sorted(objects, key=lambda o: -o["size"])
 
