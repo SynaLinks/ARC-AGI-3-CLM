@@ -1387,7 +1387,7 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
                 if d != (0.0, 0.0):
                     t["moved"] = True
                     shifts[tid] = d
-                t.update(centroid=obj["centroid"], size=obj["size"], shape_key=obj["shape_key"], last_step=step, alive=True)
+                t.update(centroid=obj["centroid"], size=obj["size"], shape_key=obj["shape_key"], colors=obj["colors"], last_step=step, alive=True)
             placed[tid] = obj
         for t in tracks:
             if t["id"] not in placed:
@@ -1428,10 +1428,10 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
 
 @primitive(status="locked")
 def assign_tracks(objects, tracks, max_jump=24.0):
-    """Match detected units to live tracks, one-to-one, by colour and
-    proximity; a changed shape or size (a bar that shrinks, a sprite half
-    hidden) costs a little but keeps the identity. Used by
-    ``track_objects`` and ``scene``.
+    """Match detected units to live tracks, one-to-one, by proximity; a
+    changed shape, size or colour (a bar that shrinks, a sprite half hidden,
+    a tile that toggles colour) costs a little but keeps the identity. Used
+    by ``track_objects`` and ``scene``.
 
     Args:
         objects (list[dict]): ``find_objects(..., merge=True)`` output.
@@ -1454,7 +1454,8 @@ def assign_tracks(objects, tracks, max_jump=24.0):
     osz = np.array([o["size"] for o in objects], dtype=float)
     tsz = np.array([t["size"] for t in live], dtype=float)
     size_cost = 4.0 * np.abs(np.log((osz[:, None] + 1) / (tsz[None, :] + 1)))
-    cost = np.where(same_color, dist + np.where(same_shape, 0.0, 6.0) + size_cost, 1e6)
+    # a recoloured object (a tile toggling colour) keeps its identity at a price
+    cost = dist + np.where(same_shape, 0.0, 6.0) + size_cost + np.where(same_color, 0.0, 10.0)
     rows, cols = linear_sum_assignment(cost)
     out = [None] * len(objects)
     for r, c in zip(rows, cols):
@@ -1602,7 +1603,9 @@ def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi
         dict: ``moved`` ``{id: (dx, dy)}`` (centroid shift of objects in
             both scenes), ``resized`` ``{id: (cells_before, cells_after)}``
             (a bar or budget that grows or shrinks), ``reshaped`` (same
-            size, different shape), ``appeared`` and ``vanished`` (ids),
+            size, different shape), ``recolored`` ``{id: (colors_before,
+            colors_after)}`` (a tile that toggles), ``appeared`` and
+            ``vanished`` (ids),
             ``relations_added`` and ``relations_removed`` as
             ``[(relation, i, j), ...]`` over the objects present in both,
             and ``text``, one line summarising all of it (``"no change"``
@@ -1615,10 +1618,12 @@ def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi
     b = scene(after, tracker, background, connectivity, roi)
     ids_a, ids_b = set(a["ids"]), set(b["ids"])
     common = sorted(ids_a & ids_b)
-    moved, resized, reshaped = {}, {}, []
+    moved, resized, reshaped, recolored = {}, {}, [], {}
     for i in common:
         oa, ob = a["objects"][i], b["objects"][i]
         d = (int(round(ob["centroid"][0] - oa["centroid"][0])), int(round(ob["centroid"][1] - oa["centroid"][1])))
+        if oa["colors"] != ob["colors"]:
+            recolored[i] = (oa["colors"], ob["colors"])
         if oa["size"] != ob["size"]:
             resized[i] = (oa["size"], ob["size"])
         elif oa["shape_key"] != ob["shape_key"]:
@@ -1638,6 +1643,8 @@ def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi
     parts = []
     if moved:
         parts.append("moved " + ", ".join(f"#{i} by ({dx},{dy})" for i, (dx, dy) in moved.items()))
+    if recolored:
+        parts.append("recolored " + ", ".join(f"#{i} {a_}->{b_}" for i, (a_, b_) in recolored.items()))
     if resized:
         parts.append("resized " + ", ".join(f"#{i} {a_}->{b_} cells" for i, (a_, b_) in resized.items()))
     if reshaped:
@@ -1650,7 +1657,7 @@ def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi
         parts.append("now " + ", ".join(f"{n}(#{i},#{j})" for n, i, j in added[:8]) + (" ..." if len(added) > 8 else ""))
     if removed:
         parts.append("no longer " + ", ".join(f"{n}(#{i},#{j})" for n, i, j in removed[:8]) + (" ..." if len(removed) > 8 else ""))
-    return {"moved": moved, "resized": resized, "reshaped": reshaped,
+    return {"moved": moved, "resized": resized, "reshaped": reshaped, "recolored": recolored,
             "appeared": sorted(ids_b - ids_a), "vanished": sorted(ids_a - ids_b),
             "relations_added": added, "relations_removed": removed,
             "text": "; ".join(parts) if parts else "no change"}
