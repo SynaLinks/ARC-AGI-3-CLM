@@ -1385,7 +1385,8 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
             "shape_key", "size", "centroid", "first_step", "last_step",
             "alive", "moved", "group"}`` (``moved``: ever changed position
             between frames; ``group``: the object id, see above);
-            ``per_step``: one ``{track_id: unit}`` per frame; ``params``:
+            ``per_step``: one ``{track_id: {"bbox", "centroid", "size"}}``
+            per frame (compact: printing the result is safe); ``params``:
             the detection arguments, reused by ``scene``.
     """
     import numpy as np
@@ -1470,7 +1471,7 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
             touched[np.ix_(idx, idx)] |= touch
             comoved[np.ix_(idx, idx)] |= comove & touch
             contained[np.ix_(idx, idx)] |= contains & touch
-        per_step.append(placed)
+        per_step.append({tid: {"bbox": u["bbox"], "centroid": u["centroid"], "size": u["size"]} for tid, u in placed.items()})
     n = len(tracks)
     if conflict.shape[0] < n:
         grown = np.zeros((n, n), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
