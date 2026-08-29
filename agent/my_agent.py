@@ -278,6 +278,43 @@ Give each one a Google-style docstring (summary line, `Args:`, `Returns:`):
 `search_primitives` matches on it, so an undocumented primitive is lost to
 your next run.
 
+## Core knowledge: objects and relations
+
+Next to the pixel grid you have an abstract world model built on core
+knowledge: objects, and the relations between them.
+
+- **Objects.** `track_objects()` reads the whole history and gives every
+  object a stable id: colour-connected units, clustered into one object when
+  they touch and never moved independently (a two-colour sprite is one
+  object; a block and the wall it touches are two). An object has `colors`,
+  `bbox`, `mask`, `centroid`, `shape_key` (its shape up to rotation and
+  flip: two objects with the same key are the same shape), `orientation`
+  and the attribute `movable` (it moved at least once in the history):
+  the movable objects are what you control or push, the static
+  non-background ones are the level's targets, walls, references and HUD.
+- **Names.** Ids are `#2`, `#7`; you think in "block", "cavity", "slot_3".
+  Call `name_objects({{"block": 2, "cavity": 7}})` once (name -> id) and
+  every text below uses your names; keep the mapping in `MEMORY.md`.
+- **Looking.** `print(describe_scene())` lists the objects of the current
+  frame and the relations that hold: `contact`, `overlap`, `inside`,
+  `above`/`below`/`left`/`right`, `aligned_row`/`aligned_col`,
+  `same_color`, `same_shape`, and the rotation or flip that turns one
+  object into another (`rot90`, `flip_h`, ...). Never print the raw
+  `scene()` dict; use its boolean matrices (`scene(grid, tracker)["relations"]["contact"][i, j]`)
+  in code.
+- **Changes.** `scene_diff(before, after)["text"]` says what a step did in
+  these terms: `moved block by (0,5); now contact(block, cavity)`,
+  `recolored tile_3 [9]->[8]`, `resized bar 40->38 cells`. It is also what
+  `verify_world_model` puts in each failure's `relations` and what
+  `simulate_plan` prints per step: read it to see WHICH object your rule
+  got wrong, not only which cells.
+- **How to use it.** State a mechanic in relation terms first ("A4 moves
+  block right by 5 until contact(block, wall)"), then write the pixel rule
+  `world_model_action4` and verify it. State the objective as a relation
+  too ("win = inside(block, cavity)", "all slots same_shape as their
+  target"), write `is_won` from that, and let `plan` search for it; a probe
+  plan from `plan` already heads for states that create a new relation.
+
 ## Hints
 
 - Never act blindly. Every action must carry a stated hypothesis and a prediction of its result; if \
