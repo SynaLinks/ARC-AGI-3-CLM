@@ -1359,13 +1359,16 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
     fuse when things touch. Frame after frame, each unit is matched to a
     live track of the same colour and shape by nearest centroid (a linear
     assignment); an unmatched unit opens a new track, an unmatched track is
-    closed. An OBJECT is a cluster of touching units (a two-colour sprite,
-    a glyph on its tile), split wherever the history shows two units
-    moving independently (one moves while the other stays, or by different
-    offsets): a car never fuses with the wall it touches. Each track's
-    ``group`` is the id of its object (the smallest track id in it); group
-    ids are the row and column order of every relation tensor built by
-    ``scene``, so scenes of different grids can be compared.
+    closed. Colour boundaries separate objects unless there is positive
+    evidence that units belong together: units that touch and MOVE BY THE
+    SAME OFFSET at the same step are one object (a two-colour sprite), and
+    so are a unit and the unit whose box contains it when they touch and
+    were never seen moving apart (a glyph on its tile, a badge). Side by
+    side neighbours that never moved together stay separate (panel tiles,
+    bars, a block and its wall). Each track's ``group`` is the id of its
+    object (the smallest track id in it); group ids are the row and column
+    order of every relation tensor built by ``scene``, so scenes of
+    different grids can be compared.
 
     Args:
         frames (list[dict] | None): Frame history, oldest first; defaults
@@ -1402,6 +1405,8 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
     tracks, per_step, parent = [], [], []
     conflict = np.zeros((0, 0), dtype=bool)   # units seen moving independently
     touched = np.zeros((0, 0), dtype=bool)    # units seen touching
+    comoved = np.zeros((0, 0), dtype=bool)    # touching units seen moving by the same offset
+    contained = np.zeros((0, 0), dtype=bool)  # touching units, one inside the other's box
 
     def root(i):
         while parent[i] != i:
@@ -1443,20 +1448,37 @@ def track_objects(frames=None, latest_frame=None, background=None, connectivity=
                      @ masks.reshape(len(ids), -1).T) > 0
             prev_alive = np.array([tracks[tid]["first_step"] < step for tid in ids])
             move = np.array([shifts.get(tid, (0.0, 0.0)) for tid in ids], dtype=float)
-            differ = (np.abs(move[:, None, :] - move[None, :, :]).sum(axis=2) > 0) & prev_alive[:, None] & prev_alive[None, :]
+            both_prev = prev_alive[:, None] & prev_alive[None, :]
+            differ = (np.abs(move[:, None, :] - move[None, :, :]).sum(axis=2) > 0) & both_prev
+            moving = np.array([tid in shifts for tid in ids])
+            comove = ~differ & both_prev & moving[:, None] & moving[None, :]
+            box = np.array([placed[tid]["bbox"] for tid in ids], dtype=int)
+            x0, y0, x1, y1 = box.T
+            contains = ((x0[:, None] <= x0[None, :]) & (x1[:, None] >= x1[None, :]) &
+                        (y0[:, None] <= y1[None, :]) & (y1[:, None] >= y1[None, :]) &
+                        (y0[:, None] <= y0[None, :]))
+            contains = contains | contains.T
             big = len(tracks)
             if conflict.shape[0] < big:
-                grown = np.zeros((big, big), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
-                grown = np.zeros((big, big), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
+                for _ in range(1):
+                    grown = np.zeros((big, big), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
+                    grown = np.zeros((big, big), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
+                    grown = np.zeros((big, big), dtype=bool); grown[:comoved.shape[0], :comoved.shape[1]] = comoved; comoved = grown
+                    grown = np.zeros((big, big), dtype=bool); grown[:contained.shape[0], :contained.shape[1]] = contained; contained = grown
             idx = np.array(ids)
             conflict[np.ix_(idx, idx)] |= differ
             touched[np.ix_(idx, idx)] |= touch
+            comoved[np.ix_(idx, idx)] |= comove & touch
+            contained[np.ix_(idx, idx)] |= contains & touch
         per_step.append(placed)
     n = len(tracks)
     if conflict.shape[0] < n:
         grown = np.zeros((n, n), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
         grown = np.zeros((n, n), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
-    for a, b in zip(*np.nonzero(np.triu(touched & ~conflict, 1))):
+        grown = np.zeros((n, n), dtype=bool); grown[:comoved.shape[0], :comoved.shape[1]] = comoved; comoved = grown
+        grown = np.zeros((n, n), dtype=bool); grown[:contained.shape[0], :contained.shape[1]] = contained; contained = grown
+    together = (comoved | contained) & ~conflict
+    for a, b in zip(*np.nonzero(np.triu(together, 1))):
         ra, rb = root(int(a)), root(int(b))
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
