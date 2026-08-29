@@ -268,8 +268,8 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 - explain_frames: summarize the recorded steps
 - track_objects, scene, scene_diff: the abstract world model next to the pixel one. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
 - world_model: apply an action id to a grid with your `world_model_action*` rules
-- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures; timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
-- plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
+- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures (each with `relations`: which object is misplaced, which contact or alignment the rules got wrong); timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
+- plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra); with no predicted win it probes toward states that create a new relation between objects (a first contact, an alignment, a shape match)
 - simulate_plan: play a plan in the world model and tell whether it clears the level (`win`, `win_at`, `steps`, first `problem`); run it on every plan before you submit it
 - submit: hand in the action plan and end the run
 
@@ -2007,12 +2007,16 @@ def world_model(grid, action, x=None, y=None):
 
 
 @primitive(status="locked")
-def verify_world_model(frames=None, latest_frame=None):
+def verify_world_model(frames=None, latest_frame=None, relations=True):
     """Check the current world model against every recorded transition.
 
     ``verify_world_model()`` checks ``inputs["frames"]``;
     ``verify_world_model(frames, latest_frame)`` takes the same arguments
     as ``plan`` (``latest_frame`` is appended when it is not already last).
+    With ``relations`` (default) each failure also carries ``relations``:
+    what differs between the predicted and the actual grid in object terms
+    (``scene_diff``: which object is misplaced, which contact or alignment
+    the rules got wrong), for the first ten failures.
 
     Two independent checks run over the frames with a non-empty grid:
 
@@ -2146,11 +2150,11 @@ def verify_world_model(frames=None, latest_frame=None):
         wrong_state = None
         if predicted["state"] != "UNKNOWN" and predicted["state"] != actual_state:
             wrong_state = (predicted["state"], actual_state)
-        raw.append((index, action, wrong, wrong_state))
+        raw.append((index, action, wrong, wrong_state, predicted["grid"], after))
 
     # Systematic cells: the same few cells wrong in nearly every failing
     # step (a decoration or HUD detail the rules get wrong by a constant).
-    failing = [set((x, y) for x, y, _, _ in wrong) for _, _, wrong, _ in raw if wrong]
+    failing = [set((x, y) for x, y, _, _ in wrong) for _, _, wrong, _, _, _ in raw if wrong]
     systematic = set()
     if len(failing) >= 2:
         tally = {}
@@ -2162,7 +2166,8 @@ def verify_world_model(frames=None, latest_frame=None):
             systematic = set()
     ignored = systematic | strip
 
-    for index, action, wrong, wrong_state in raw:
+    tracker = None
+    for index, action, wrong, wrong_state, predicted_grid, actual_grid in raw:
         checked += 1
         counts[action][0] += 1
         wrong = [cell for cell in wrong if (cell[0], cell[1]) not in ignored]
@@ -2170,12 +2175,20 @@ def verify_world_model(frames=None, latest_frame=None):
             passed += 1
             continue
         counts[action][1] += 1
-        failures.append({
+        failure = {
             "step": index,
             "action": action,
             "wrong_cells": wrong[:20],
             "wrong_state": wrong_state,
-        })
+        }
+        if relations and wrong and len(failures) < 10:
+            try:
+                if tracker is None:
+                    tracker = track_objects(shown)
+                failure["relations"] = scene_diff(predicted_grid, actual_grid, tracker)["text"]
+            except Exception as exc:
+                failure["relations"] = f"scene_diff failed: {type(exc).__name__}: {exc}"
+        failures.append(failure)
     prior = (checked - passed + 1) / (checked + 2)
     offered = {a for frame in frames for a in (frame.get("available_actions") or []) if a in counts}
     offered = offered or set(actions)
@@ -2231,6 +2244,10 @@ def simulate_plan(actions, latest_frame=None):
         latest_frame = inputs["latest_frame"]
     grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
     trajectory, problem, state, win_at = [], None, "NOT_FINISHED", None
+    try:
+        tracker = track_objects()
+    except Exception:
+        tracker = None
     for index, planned in enumerate(actions, 1):
         action = int(planned.get("id", 0))
         data = planned.get("data") or {}
@@ -2242,8 +2259,14 @@ def simulate_plan(actions, latest_frame=None):
         after = np.asarray(out["grid"], dtype=np.int64)
         changed = int((after != grid).sum()) if after.shape == grid.shape else -1
         state = out["state"]
+        change = describe_change(grid, after)
+        if tracker is not None and changed:
+            try:
+                change = scene_diff(grid, after, tracker)["text"] + f" ({changed} cells)"
+            except Exception:
+                pass
         trajectory.append({"action": action if action != 6 else f"6@{data.get('x')},{data.get('y')}",
-                           "changed_cells": changed, "change": describe_change(grid, after), "state": state})
+                           "changed_cells": changed, "change": change, "state": state})
         grid = after
         if state == "WIN":
             win_at = index
@@ -2263,6 +2286,29 @@ def simulate_plan(actions, latest_frame=None):
         "trajectory": trajectory,
         "final_grid": grid,
     }
+
+
+@primitive(status="locked")
+def scene_signature(grid, tracker=None):
+    """Two hashable signatures of a grid's abstract state, for novelty tests.
+
+    Args:
+        grid (array-like): Grid to summarise.
+        tracker (dict | None): ``track_objects`` output (see ``scene``).
+
+    Returns:
+        tuple[bytes, bytes]: ``(relations, boxes)``: the object ids present
+            plus every relation matrix of ``scene`` packed to bits, and the
+            same ids plus every object's bounding box. Two grids with equal
+            ``relations`` show the same objects in the same relations; equal
+            ``boxes`` means the same objects in the same places.
+    """
+    import numpy as np
+    sc = scene(grid, tracker)
+    ids = np.array(sc["ids"], dtype=np.int64).tobytes()
+    rel = b"".join(np.packbits(sc["relations"][k]).tobytes() for k in sorted(sc["relations"]))
+    boxes = np.array([sc["objects"][i]["bbox"] for i in sc["ids"]], dtype=np.int64).tobytes()
+    return ids + rel, ids + boxes
 
 
 @primitive(status="locked")
@@ -2343,10 +2389,12 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     on better-verified actions is preferred.
 
     Target, in order: the cheapest predicted ``"WIN"`` state; otherwise a
-    chain of probes: the cheapest reachable state whose grid was never
-    observed in ``frames``, then from there the next nearest unobserved
-    state, and so on up to ``probes`` states, so one plan gathers several
-    pieces of new evidence instead of one action per investigation. The result only
+    chain of probes through states never observed in ``frames``, preferring
+    at each hop a state that creates a NEW RELATION between objects
+    (``scene``: a first contact, an alignment, a match of shapes) over one
+    that merely moves something to a new place over one that only differs
+    in pixels, so probes head for the states where objectives live; up to
+    ``probes`` hops, so one plan gathers several pieces of new evidence. The result only
     depends on ``frames`` and the world model: same inputs, same plan.
 
     Expansion stops at ``horizon`` depth, after ``max_expansions`` rollouts,
@@ -2390,7 +2438,7 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     # RESET (0) is always available: it restarts the level on inputs["level_start"].
     available = [0] + [a for a in (latest_frame.get("available_actions") or range(1, 8)) if 1 <= a <= 7]
     simple = [(a, None, None) for a in available if a != 6]
-    report = verify_world_model(frames)
+    report = verify_world_model(frames, relations=False)
     uncertainty = report["uncertainty"]
     # A timer or budget strip ticks on every step: two grids that differ only
     # there are the same state, else every probe looks like new evidence and
@@ -2488,22 +2536,58 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         target = min(win_nodes, key=lambda v: (dist[v], v))
         return {"actions": path_to(0, target, dist, pred)}
 
-    # No predicted win: chain probes through unobserved states.
+    # No predicted win: chain probes through unobserved states, relations first.
     novel = {
         v for v in reachable
         if states[v] != "GAME_OVER" and key_of(grids[v]) not in seen
     }
     if not novel:
         return plan_probe(grid, available)
+
+    # Relation-space signatures of the recorded history and of candidates
+    # (evaluated lazily, nearest first, at most `budget` scenes per hop).
+    tracker, seen_rel, seen_box, sig_cache = None, set(), set(), {}
+    try:
+        tracker = track_objects(frames)
+        for f in frames:
+            if f.get("frame"):
+                r, b = scene_signature(f["frame"][-1], tracker)
+                seen_rel.add(r)
+                seen_box.add(b)
+    except Exception:
+        tracker = None
+
+    def signature(v):
+        if v not in sig_cache:
+            sig_cache[v] = scene_signature(grids[v], tracker)
+        return sig_cache[v]
+
+    def pick(candidates, budget=40):
+        ordered = sorted(candidates, key=lambda v: (dist[v], v))
+        if tracker is None:
+            return ordered[0]
+        best_box = None
+        for v in ordered[:budget]:
+            r, b = signature(v)
+            if r not in seen_rel:
+                return v
+            if best_box is None and b not in seen_box:
+                best_box = v
+        return best_box if best_box is not None else ordered[0]
+
     path, source = [], 0
     probe_horizon = min(int(horizon), 10)
     for _ in range(max(1, int(probes))):
         candidates = [v for v in novel if np.isfinite(dist[v]) and v != source]
         if not candidates:
             break
-        target = min(candidates, key=lambda v: (dist[v], v))
+        target = pick(candidates)
         path.extend(path_to(source, target, dist, pred))
         novel.discard(target)
+        if tracker is not None:
+            r, b = signature(target)
+            seen_rel.add(r)
+            seen_box.add(b)
         source = target
         if len(path) >= probe_horizon or not novel:
             break
