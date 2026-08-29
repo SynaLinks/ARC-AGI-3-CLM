@@ -1834,7 +1834,7 @@ def plan_probe(grid, available):
 
 
 @primitive(status="locked")
-def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, horizon=60):
+def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, horizon=60, probes=5):
     """Find the shortest action sequence the world model predicts to win.
 
     Deterministic graph search, no heuristics. The states reachable from
@@ -1842,15 +1842,18 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     plus RESET (id 0, back to ``inputs["level_start"]`` at cost 1), is
     applied with ``world_model``, and identical predicted grids become one
     node.
+    
     ``"GAME_OVER"`` states are kept as dead ends and never expanded. The
     explored graph is then solved with ``scipy.sparse.csgraph.dijkstra``:
     an edge costs ``1`` plus the per-action error rate measured by
     ``verify_world_model``, so among equally short plans the one that relies
     on better-verified actions is preferred.
 
-    Target, in order: the cheapest predicted ``"WIN"`` state; otherwise the
-    cheapest reachable state whose grid was never observed in ``frames``,
-    i.e. the shortest probe that yields new evidence. The result only
+    Target, in order: the cheapest predicted ``"WIN"`` state; otherwise a
+    chain of probes: the cheapest reachable state whose grid was never
+    observed in ``frames``, then from there the next nearest unobserved
+    state, and so on up to ``probes`` states, so one plan gathers several
+    pieces of new evidence instead of one action per investigation. The result only
     depends on ``frames`` and the world model: same inputs, same plan.
 
     Expansion stops at ``horizon`` depth, after ``max_expansions`` rollouts,
@@ -1867,6 +1870,10 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         max_expansions (int, optional): Maximum number of world-model
             rollouts. Defaults to 4000.
         horizon (int, optional): Maximum plan length. Defaults to 60.
+        probes (int, optional): When no win is predicted, how many
+            unobserved states the probe plan chains through. Defaults to 5;
+            a probe plan is also cut at 10 actions, so a wrong model costs
+            at most that many.
 
     Returns:
         dict: An action plan ``{"actions": [...]}``. Each action has the
@@ -1890,17 +1897,30 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     # RESET (0) is always available: it restarts the level on inputs["level_start"].
     available = [0] + [a for a in (latest_frame.get("available_actions") or range(1, 8)) if 1 <= a <= 7]
     simple = [(a, None, None) for a in available if a != 6]
+    report = verify_world_model(frames)
+    uncertainty = report["uncertainty"]
+    # A timer or budget strip ticks on every step: two grids that differ only
+    # there are the same state, else every probe looks like new evidence and
+    # the search wanders along the strip (vc33 lost 40 clicks to it).
+    strip = set(map(tuple, report.get("ignored_cells", {}).get("strip", [])))
+    keep = np.ones(grid.shape, dtype=bool)
+    for sx, sy in strip:
+        if 0 <= sy < keep.shape[0] and 0 <= sx < keep.shape[1]:
+            keep[sy, sx] = False
+
+    def key_of(g):
+        return np.where(keep, g, -1).tobytes()
+
     seen = {
-        np.asarray(f["frame"][-1], dtype=np.int64).tobytes()
+        key_of(np.asarray(f["frame"][-1], dtype=np.int64))
         for f in frames if f.get("frame")
     }
-    uncertainty = verify_world_model(frames)["uncertainty"]
 
     # -- expand: breadth-first over state keys ---------------------------------
     grids = [grid]
     states = ["NOT_FINISHED"]
     depth = [0]
-    keys = {grid.tobytes(): 0}
+    keys = {key_of(grid): 0}
     edges = {}          # (u, v) -> (cost, action, x, y); cheapest edge per pair
     win_nodes = []
     win_depth = None
@@ -1917,7 +1937,7 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         g = grids[u]
         moves = list(simple)
         if 6 in available:
-            moves.extend(plan_click_targets(g))
+            moves.extend(m for m in plan_click_targets(g) if (m[1], m[2]) not in strip)
         for action, x, y in moves:
             if expansions >= max_expansions or time.monotonic() >= deadline:
                 exhausted = True
@@ -1929,7 +1949,7 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
                 continue
             after = np.asarray(predicted["grid"], dtype=np.int64)
             state = predicted["state"]
-            k = after.tobytes()
+            k = key_of(after)
             v = keys.get(k)
             if v is None:
                 v = len(grids)
@@ -1959,29 +1979,43 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     dist, pred = dijkstra(graph, directed=True, indices=0, return_predecessors=True)
     reachable = [v for v in range(1, n) if np.isfinite(dist[v])]
 
-    target = None
+    def path_to(source, target, dist, pred):
+        steps = []
+        v = int(target)
+        while v != source:
+            u = int(pred[v])
+            _, action, x, y = edges[(u, v)]
+            data = {"x": int(x), "y": int(y)} if action == 6 else {}
+            steps.append({"id": int(action), "data": data})
+            v = u
+        steps.reverse()
+        return steps
+
     if win_nodes:
         target = min(win_nodes, key=lambda v: (dist[v], v))
-    elif reachable:
-        novel = [
-            v for v in reachable
-            if states[v] != "GAME_OVER" and grids[v].tobytes() not in seen
-        ]
-        if novel:
-            target = min(novel, key=lambda v: (dist[v], v))
-    if target is None:
-        return plan_probe(grid, available)
+        return {"actions": path_to(0, target, dist, pred)}
 
-    path = []
-    v = int(target)
-    while v != 0:
-        u = int(pred[v])
-        _, action, x, y = edges[(u, v)]
-        data = {"x": int(x), "y": int(y)} if action == 6 else {}
-        path.append({"id": int(action), "data": data})
-        v = u
-    path.reverse()
-    return {"actions": path}
+    # No predicted win: chain probes through unobserved states.
+    novel = {
+        v for v in reachable
+        if states[v] != "GAME_OVER" and key_of(grids[v]) not in seen
+    }
+    if not novel:
+        return plan_probe(grid, available)
+    path, source = [], 0
+    probe_horizon = min(int(horizon), 10)
+    for _ in range(max(1, int(probes))):
+        candidates = [v for v in novel if np.isfinite(dist[v]) and v != source]
+        if not candidates:
+            break
+        target = min(candidates, key=lambda v: (dist[v], v))
+        path.extend(path_to(source, target, dist, pred))
+        novel.discard(target)
+        source = target
+        if len(path) >= probe_horizon or not novel:
+            break
+        dist, pred = dijkstra(graph, directed=True, indices=source, return_predecessors=True)
+    return {"actions": path[:probe_horizon]}
 
 ################################################################################
 ## Compositional Language Model
