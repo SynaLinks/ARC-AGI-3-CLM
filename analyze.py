@@ -306,6 +306,7 @@ def analyze(plain, agent, blocks, replays=()):
     summary["total_levels"] = sum(r["levels"] for r in per_game.values())
     summary["first_levels"] = "/".join("-" if r["first_level"] is None else str(r["first_level"])
                                        for r in per_game.values())
+    summary["levels_per_game"] = "/".join(str(r["levels"]) for r in per_game.values())
     last_play = plays[-1]["time"] if plays else None
     if last_play and agent:
         summary["agent"]["seconds_since_last_action"] = (to_seconds(agent[-1]["time"]) - to_seconds(last_play)) % 86400
@@ -397,8 +398,11 @@ def print_table(rows, total_minutes, note=""):
               f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
               f"{r['errors']:6}  {(r['state'] or '?'):13} {status}")
     first = "/".join("-" if r["first_level"] is None else str(r["first_level"]) for r in rows)
+    per_game = "/".join(str(r["levels"]) for r in rows)
     print(f"{'TOTAL':8} {sum(r['levels'] for r in rows):6} {first:>11} {sum(r['actions'] for r in rows):7} "
           f"{total_minutes:7.1f}{note}")
+    print(f"{'':8} {per_game:>6}  levels per game ({'/'.join(r['game'] for r in rows)}), "
+          f"results.tsv column 3")
 
 
 def print_report(summary, agent, args):

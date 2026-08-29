@@ -188,31 +188,38 @@ three.arcprize.org so you can watch what the agent actually did.
 When an experiment is done, log it to `results.tsv` (tab-separated, NOT
 comma-separated — commas break in descriptions).
 
-The TSV has a header row and 7 columns:
+The TSV has a header row and 8 columns:
 
 ```
-commit    levels    first    actions    minutes    status    description
+commit    levels    per_game    first    actions    minutes    status    description
 ```
 
 1. git commit hash (short, 7 chars)
-2. total levels completed over the four games (e.g. 3) — use 0 for crashes
-3. actions to the first level, one value per game in `GAME` order, joined
+2. total levels completed over the games (e.g. 3) — use 0 for crashes
+3. levels completed per game, one value per game in `GAME` order, joined with
+   `/` (e.g. `1/0/2/0`; it sums to column 2) — use `-/-/-/-` for crashes.
+   `analyze.py` prints this string under the TOTAL row of its table.
+4. actions to the first level, one value per game in `GAME` order, joined
    with `/`, `-` for a game that never cleared one (e.g. `37/-/-/12`) — use
    `-/-/-/-` for crashes
-4. total actions used over the four games (e.g. 637) — use 0 for crashes
-5. wall-clock minutes of the slowest game, round to .1f (45.0 when it ran to
+5. total actions used over the games (e.g. 637) — use 0 for crashes
+6. wall-clock minutes of the slowest game, round to .1f (45.0 when it ran to
    the budget) — use 0.0 for crashes
-6. status: `keep`, `discard`, or `crash`
-7. short text description of what this experiment tried
+7. status: `keep`, `discard`, or `crash`
+8. short text description of what this experiment tried
+
+Columns 3 and 4 have one slot per game of the run's `GAME` set, so a row is
+only comparable to rows with the same set; when a run uses a different set,
+say so in the description.
 
 Example:
 
 ```
-commit    levels    first    actions    minutes    status    description
-a1b2c3d    1    -/-/-/58    800    231.3    keep    baseline
-b2c3d4e    3    41/-/-/49    757    202.0    keep    drop the code examples from the prompt
-c3d4e5f    3    39/-/-/120    800    248.2    discard    raise MAX_ITERATIONS to 25 (ft09 first level much slower)
-d4e5f6g    0    -/-/-/-    0    0.0    crash    plan over sub-frames (IndexError in verify_world_model)
+commit    levels    per_game    first    actions    minutes    status    description
+a1b2c3d    1    0/0/0/1    -/-/-/58    800    231.3    keep    baseline
+b2c3d4e    3    1/0/0/2    41/-/-/49    757    202.0    keep    drop the code examples from the prompt
+c3d4e5f    3    2/0/0/1    39/-/-/120    800    248.2    discard    raise MAX_ITERATIONS to 25 (ft09 first level much slower)
+d4e5f6g    0    -/-/-/-    -/-/-/-    0    0.0    crash    plan over sub-frames (IndexError in verify_world_model)
 ```
 
 ## The experiment loop
