@@ -51,7 +51,7 @@ process per game in parallel, each writing its own log:
 
 ```
 for g in ls20 tr87 vc33 ft09; do
-  ( timeout -k 30 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1;
+  ( timeout -k 30 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 300 > run_$g.log 2>&1;
     rc=$?; { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && echo '[HARNESS] timeout: killed after 45m' >> run_$g.log;
     echo "[HARNESS] exit code $rc" >> run_$g.log ) &
 done; wait $GAMES
@@ -62,6 +62,13 @@ that never advances) fills 11 GB in 40 s, faster than the sandbox timeout;
 the launchers therefore start `memwatch.sh`, which kills any python process
 above 3 GB RSS. The agent sees `process exited with code 137` as the
 snippet's error and carries on. Do not launch games without it.
+
+**Step cap is 300 since explore-then-replay (d39eb76):** play 1 is a 200-action
+unscored exploration, then a full reset opens the scored play 2 with 80 actions;
+`--max-steps` must cover both. Results before that commit used 200 and are not
+action-comparable, levels and first-level actions still are (first-level actions
+are counted from the full reset by `analyze.py`? no: they count all actions, so
+read them as play-2 actions minus 201).
 
 **Never run more than 4 games at once.** Each game process (agent host plus
 its Mirage sandbox) takes ~0.5 GB at init and grows ~3 MB per snippet; on
