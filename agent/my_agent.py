@@ -191,9 +191,9 @@ description of each of them -->
 FINAL_INSTRUCTIONS = """Return the action plan to play next. The result must
 have one field, `actions`: a list of `{"id": <1-7>, "data": {...}}` in play
 order, ACTION6 carrying `x`/`y` in `data`. This is the output of
-`plan(inputs["frames"], inputs["latest_frame"])` you computed in a snippet,
-copied as is. If you never ran `plan` in this investigation, return at most
-ONE probe action with a stated prediction, or an empty list (the harness then
+`plan(inputs["frames"], inputs["latest_frame"])` you computed in a snippet
+and checked with `simulate_plan`, copied as is. If you never ran `plan` in
+this investigation, return at most ONE probe action with a stated prediction, or an empty list (the harness then
 plays one random action and investigates again). Never hand-write a
 sequence of actions here: the harness plays it blindly and drops it at the
 first action that leaves the frame unchanged."""
@@ -268,6 +268,7 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 - world_model: apply an action id to a grid with your `world_model_action*` rules
 - verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures; timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
 - plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra)
+- simulate_plan: play a plan in the world model and tell whether it clears the level (`win`, `win_at`, `steps`, first `problem`); run it on every plan before you submit it
 - submit: hand in the action plan and end the run
 
 Every top-level function you define in a snippet using `run_python_code` becomes a primitive too.
@@ -292,9 +293,10 @@ plan on a hypothesis, verify it with `verify_world_model`: check that it reprodu
 `is_won` ignores. Before probing again, use `diff_grid` on the recorded frames around the near-miss: \
 the regions that differ are the candidates for that hidden variable; add the relevant one to `is_won`.
 - ALWAYS submit `plan(inputs["frames"], inputs["latest_frame"])`: it searches your verified world model \
-for the shortest path to a win, or to the nearest unseen state when no win is predicted. The only hand-written \
-submit is a deliberate probe of ONE action whose effect is still uncertain, with a stated prediction. Never \
-hand-write a sequence: the harness plays a plan one action at a time and drops the rest at the first action \
+for the shortest path to a win, or to the nearest unseen state when no win is predicted. Before any submit run \
+`simulate_plan(the_plan)`: it tells whether the plan is predicted to clear the level and in how many steps, or \
+where it breaks. A hand-written submit is either a deliberate probe of ONE action whose effect is still uncertain, \
+with a stated prediction, or a sequence `simulate_plan` predicts to WIN. Never hand-write a longer sequence otherwise: the harness plays a plan one action at a time and drops the rest at the first action \
 that leaves the frame unchanged, which is where runs stall; `plan` never proposes such an action. If an \
 action produced no change or a bad outcome, do not simply repeat it; form a new hypothesis for why the \
 result would differ and update your world model before submitting again.
@@ -1769,6 +1771,73 @@ def verify_world_model(frames=None, latest_frame=None):
             for action, (tested, failed) in counts.items()
             if action in offered
         },
+    }
+
+
+@primitive(status="locked")
+def simulate_plan(actions, latest_frame=None):
+    """Play a plan in the world model and say whether it clears the level.
+
+    Use it before submitting: on a plan from ``plan`` to see how many steps
+    it needs and that it ends in a predicted WIN, and on a hand-written
+    sequence to check it is worth bursting. The simulation stops at the
+    first predicted WIN, GAME_OVER, no-op (the harness drops the rest of a
+    plan at an action that leaves the frame unchanged) or unknown rule.
+
+    Args:
+        actions (list[dict] | dict): The plan, ``[{"id": <0-7>, "data":
+            {...}}, ...]`` or the dict ``plan`` returns.
+        latest_frame (dict | None): Frame to start from; defaults to
+            ``inputs["latest_frame"]``.
+
+    Returns:
+        dict: ``win`` (bool, the model predicts the level cleared),
+            ``win_at`` (1-based number of actions to the win, or None),
+            ``steps`` (actions simulated), ``final_state`` (``"WIN"``,
+            ``"GAME_OVER"``, ``"NOT_FINISHED"`` or ``"UNKNOWN"``),
+            ``problem`` (None, or ``"no-op at action i"``, ``"unknown rule
+            for action a"``, ``"GAME_OVER at action i"``), ``trajectory``
+            (per action: ``action``, ``changed_cells``, ``change`` from
+            ``describe_change``, ``state``) and ``final_grid``.
+    """
+    import numpy as np
+    if isinstance(actions, dict):
+        actions = actions.get("actions") or []
+    if latest_frame is None:
+        latest_frame = inputs["latest_frame"]
+    grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
+    trajectory, problem, state, win_at = [], None, "NOT_FINISHED", None
+    for index, planned in enumerate(actions, 1):
+        action = int(planned.get("id", 0))
+        data = planned.get("data") or {}
+        try:
+            out = world_model(grid, action, data.get("x"), data.get("y"))
+        except NotImplementedError:
+            problem = f"unknown rule for action {action}"
+            break
+        after = np.asarray(out["grid"], dtype=np.int64)
+        changed = int((after != grid).sum()) if after.shape == grid.shape else -1
+        state = out["state"]
+        trajectory.append({"action": action if action != 6 else f"6@{data.get('x')},{data.get('y')}",
+                           "changed_cells": changed, "change": describe_change(grid, after), "state": state})
+        grid = after
+        if state == "WIN":
+            win_at = index
+            break
+        if state == "GAME_OVER":
+            problem = f"GAME_OVER at action {index}"
+            break
+        if changed == 0:
+            problem = f"no-op at action {index}: the harness drops the plan there"
+            break
+    return {
+        "win": win_at is not None,
+        "win_at": win_at,
+        "steps": len(trajectory),
+        "final_state": state,
+        "problem": problem,
+        "trajectory": trajectory,
+        "final_grid": grid,
     }
 
 
