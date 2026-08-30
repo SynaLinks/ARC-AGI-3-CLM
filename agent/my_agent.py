@@ -83,6 +83,29 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
+# glibc gives every thread that allocates its own 64 MB malloc arena and never
+# hands freed memory in it back, so a host with ~28 threads (asyncio executor,
+# sandbox I/O, httpx) sat at 1.8 GB of resident arenas after an hour while its
+# Python objects totalled 14 MB (MEMTRACE, 2026-08-30). Cap the arenas before
+# any thread starts; `malloc_trim` after each investigation returns the rest.
+try:
+    import ctypes as _ctypes
+    import ctypes.util as _ctypes_util
+    _LIBC = _ctypes.CDLL(_ctypes_util.find_library("c") or "libc.so.6")
+    _LIBC.mallopt(-8, 2)  # M_ARENA_MAX
+except Exception:  # not glibc: nothing to cap
+    _LIBC = None
+
+
+def malloc_trim() -> None:
+    """Give freed heap pages back to the OS (all arenas, glibc >= 2.8)."""
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
+
+
 # Silence litellm's chatty INFO output (LITELLM_LOG is set above, before import).
 for _name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "litellm", "httpx"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -2724,6 +2747,7 @@ class MyAgent(Agent):
 
         if not self.plan:
             self.investigations += 1
+            malloc_trim()
             if MEMTRACE:
                 self.memtrace(step)
             LOG.info("investigate #%d start step=%d frames=%d subframes=%d state=%s levels=%d available=%s",
