@@ -175,7 +175,7 @@ record has already killed. Nothing else belongs here. The controls and the
 mechanics live in the `world_model_*` primitives and `verify_world_model`
 judges them; the board lives in the frames. Describe neither.
 
-One line per candidate, oldest first, its state in the brackets:
+One line per candidate, newest first under its heading, its state in the brackets:
   [ ] untested   [~] being tested   [x] ruled out   [v] confirmed
 Positions are `(x=<col>, y=<row>)`, boxes `x<c0>-<c1>, y<r0>-<r1>`.
 
@@ -233,13 +233,23 @@ tested, `[x]` ruled out, `[v]` confirmed. It exists so that no turn proposes
 a hypothesis an earlier turn already killed, and so that a test one turn
 started is read out by the next.
 
-Do not write the board, the positions, the mechanics or a narrative of the
-turn into it. Anything that changes when an action is played is stale the
-moment you write it; the frames are the record of that.
+Every line you write is a line the next turn has to check against the
+frames before it can act on it, and it will, at about a minute a line,
+because it cannot know which are still true. A fact it can recompute from
+`inputs["latest_frame"]` in one snippet costs it more to read than to
+recompute, so the board, the positions and the mechanics do not go in: the
+frames and the `world_model_*` rules are the record of those, and a
+"reference" section is one the reader has to audit anyway. The one place a
+position belongs is the `Test:` clause of a `[ ]` line, which names exactly
+the objects that matter. A hypothesis you have and did not write as a `[ ]`
+line is lost to the next turn however well you described the board.
 
-Read it first, with `read_memory()`. Then, with `update_memory(...)`,
-write the ledger line at the moment the state changes, not at the end of
-the turn (a turn can be cut off at any point):
+Read it first, with `read_memory()`. Then write the ledger line at the
+moment the state changes, not at the end of the turn (a turn can be cut
+off at any point). A line is one call: `update_memory("[ ] ...",
+old="## is_won", append=True)` adds it under the heading and touches
+nothing else; `update_memory("[x] ...", old="[ ] ...")` flips one line's
+state. Never rewrite the whole file: that is how a ledger gets lost.
 - you propose an objective: add its `[ ]` line, with the cheapest probe
   that would make it fire, BEFORE you start testing it. Check the `[x]`
   lines first: a candidate already there is dead, do not re-propose it in
@@ -257,7 +267,7 @@ the turn (a turn can be cut off at any point):
 - search_primitives: search for python primitives stored in your long-term memory
 - read_primitives: read python primitives (including its dependencies)
 - read_memory: read `/MEMORY.md`
-- update_memory: replace `/MEMORY.md`, or one exact substring of it with `old`
+- update_memory: `append=True` with `old="## is_won"` adds one line under that heading; `old` alone replaces that one substring; neither replaces the file
 - run_python_code: run a snippet in the persistent sandbox; only printed output comes back
 
 A TOOL IS NOT A SANDBOX PRIMITIVE, NEVER CALL THEM FROM A PYTHON SNIPPET.
@@ -2210,15 +2220,24 @@ def build_native_tools(primitive_library, sandbox=None):
         content = result.get("content", "") if isinstance(result, dict) else str(result)
         return {"content": content}
 
-    async def update_memory(content: str, old: Optional[str] = None):
+    async def update_memory(content: str, old: Optional[str] = None, append: bool = False):
         """Updates the objective ledger (/MEMORY.md).
 
+        The usual call adds one ledger line: ``update_memory("[ ] ...",
+        old="## is_won", append=True)`` inserts it right under that heading
+        and touches nothing else. Flipping a line's state is
+        ``update_memory("[x] ...", old="[ ] ...")``. A call with neither
+        ``old`` nor ``append`` replaces the whole file.
+
         Args:
-            content (str): Replacement contents for ``/MEMORY.md`` when
-                ``old`` is omitted, or replacement text for the matched
-                substring when ``old`` is provided.
-            old (str | None): Optional exact substring to replace. When set,
-                it must appear exactly once in the current memory.
+            content (str): The line to add (``append``), the replacement for
+                the matched substring (``old``), or the whole new file.
+            old (str | None): Exact substring, appearing once. With
+                ``append`` the line goes right after it; otherwise it is
+                replaced by ``content``.
+            append (bool): Insert ``content`` on a new line after ``old``,
+                or at the end of the file when ``old`` is omitted, instead
+                of replacing anything. Defaults to False.
 
         Returns:
             dict[str, int | str]: Number of characters written under
@@ -2229,7 +2248,10 @@ def build_native_tools(primitive_library, sandbox=None):
         if sandbox is not None:
             result = await sandbox.read_file(f"/{MEMORY_FILE}")
             current = result.get("content", "") if isinstance(result, dict) else str(result)
-        if old is None:
+        if old is None and append:
+            updated = current.rstrip("\n") + "\n" + content.strip("\n") + "\n"
+            mode = "append"
+        elif old is None:
             updated = content
             mode = "replace"
         else:
@@ -2237,8 +2259,15 @@ def build_native_tools(primitive_library, sandbox=None):
             if count != 1:
                 LOG.info("memory edit refused: old matched %d time(s)", count)
                 return {"error": f"old string matched {count} time(s), expected 1"}
-            updated = current.replace(old, content, 1)
-            mode = "edit"
+            if append:
+                end = current.index(old) + len(old)
+                line_end = current.find("\n", end)
+                line_end = len(current) if line_end == -1 else line_end
+                updated = current[:line_end] + "\n" + content.strip("\n") + current[line_end:]
+                mode = "append"
+            else:
+                updated = current.replace(old, content, 1)
+                mode = "edit"
         await sandbox.write_file(f"/{MEMORY_FILE}", updated)
         LOG.info("memory %s: %d chars (was %d)", mode, len(updated), len(current))
         return {"written": len(updated), "mode": mode}
