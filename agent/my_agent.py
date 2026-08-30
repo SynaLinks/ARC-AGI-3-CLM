@@ -184,6 +184,13 @@ description of each of them -->
      (verified against the frames) or `assumed`; which world_model_* rules
      and predicates are written and pass verify_world_model -->
 
+## Win conditions
+<!-- one line per candidate is_won, with the counters from
+     verify_world_model's predicate_reliability that last judged it:
+     `<expression> — alive (checked=N, FP=0, FN=0)` /
+     `ruled out: <expression> — FP=3, fired at steps 41,58,77`
+     Delete a candidate the record has falsified; never keep it "just in case". -->
+
 ## Working memory
 <!-- this level: where the avatar/pieces are, what was tried, and one
      "ruled out: <specific falsified probe>" line per falsified probe -->
@@ -207,6 +214,14 @@ Your job is to discover and encode the game's rules in these functions:
 There are no instructions: you must discover the game's mechanics, objective, and \
 controls by experimenting and observing.
 
+`is_won` is the hard one and the one that decides the run. Rules for what the
+actions DO are cheap: every recorded step tests them, and `verify_world_model`
+will tell you when they are right. Nothing tests what the game WANTS until a
+level is actually cleared, so a run can reach a perfectly verified world model
+and still never win, because `plan` has no target to search for. Treat the
+objective as the thing you are looking for, and the mechanics as what you need
+in order to look.
+
 ## Your memory: MEMORY.md
 
 You maintain a memory across attempts in `/MEMORY.md`. Each run starts with
@@ -220,6 +235,10 @@ self, not a journal, and it has three sections:
   the controls, the mechanics, and the objective each
   marked `verified` (verified against the frames using `verify_world_model`) 
   or `assumed`;
+- **Win conditions**: One line per candidate `is_won`, with the
+  `predicate_reliability` counters that last judged it, and a `ruled out:`
+  line for each one the record has falsified. This is the list the next
+  turn and the next run start from instead of guessing again.
 - **Working memory**: Your current attempt — the level, the avatar's position, 
   your plan and next step, what you have tried, and what this level's evidence \
   has ruled out, this is destined to your future self on next run.
@@ -247,6 +266,9 @@ further analysis or snippet when:
   the same analysis.
 - a `world_model_*` rule or predicate starts (or stops) passing
   `verify_world_model`.
+- `predicate_reliability["is_won"]` moved: a candidate gained a false
+  positive (write the `ruled out:` line now) or survived more frames
+  (update its counters).
 A memory that still lists a falsified objective as the plan is worse than an
 empty one: your next self will follow it.
 
@@ -267,10 +289,9 @@ Python functions ONLY defined in the sandbox; call them from snippets using `run
 
 - render_grid, diff_grid, describe_grid, find_objects, background_colors: inspect a grid or a region of it
 - explain_frames: summarize the recorded steps
-- describe_scene, track_objects, scene, scene_diff, name_objects: the abstract world model next to the pixel one. Print `describe_scene()` to look at a state (never print the raw `scene` dict: its cells and masks are thousands of numbers); use `scene`'s tensors in code. Name the objects once (`name_objects({{"block": 2, "cavity": 7}})`, name -> track id, keep the mapping in MEMORY.md) and every relational text uses your names. `track_objects()` gives the history's objects stable ids (colour units clustered into objects, split where they moved independently); `scene(grid, tracker)` returns those objects and one boolean matrix per core relation (contact, overlap, inside, above/below/left/right, aligned_row/col, same_color, same_shape, and the rotation/flip turning one object into another) in object-id order; `scene_diff(before, after, tracker)` says which objects moved and which relations appeared or vanished
 - world_model: apply an action id to a grid with your `world_model_action*` rules
-- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures (each with `relations`: which object is misplaced, which contact or alignment the rules got wrong); timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
-- plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra); with no predicted win it probes toward states that create a new relation between objects (a first contact, an alignment, a shape match)
+- verify_world_model: verify every recorded step against your rules and every recorded grid against `is_won`/`is_game_over`, return failures; `predicate_failures` is the `is_won`/`is_game_over` half and the one to read first; timer strips and cells wrong by a constant on every step are reported as `ignored_cells`, not failures: do not spend turns modelling them
+- plan: deterministic shortest-path search over the world model (BFS over predicted grids, solved with Dijkstra); it searches for a state your `is_won` accepts, so an `is_won` that is never true turns every plan into an aimless probe
 - simulate_plan: play a plan in the world model and tell whether it clears the level (`win`, `win_at`, `steps`, first `problem`); run it on every plan before you submit it
 - submit: hand in the action plan and end the run
 
@@ -279,59 +300,54 @@ Give each one a Google-style docstring (summary line, `Args:`, `Returns:`):
 `search_primitives` matches on it, so an undocumented primitive is lost to
 your next run.
 
-## Core knowledge: objects and relations
+## Discovering the objective
 
-Next to the pixel grid you have an abstract world model built on core
-knowledge: objects, and the relations between them.
+`is_won(grid)` is what `plan` searches for, and the rule the record judges
+hardest. `verify_world_model` runs it against every recorded grid and
+answers in `predicate_reliability["is_won"]`:
 
-- **Objects.** `track_objects()` reads the whole history and gives every
-  object a stable id: colour-connected units, clustered into one object when
-  they touch and never moved independently (a two-colour sprite is one
-  object; a block and the wall it touches are two). An object has `colors`,
-  `bbox`, `mask`, `centroid`, `shape_key` (its shape up to rotation and
-  flip: two objects with the same key are the same shape), `orientation`
-  and the attribute `movable` (it moved at least once in the history):
-  the movable objects are what you control or push, the static
-  non-background ones are the level's targets, walls, references and HUD.
-- **Names.** Ids are `#2`, `#7`; you think in "block", "cavity", "slot_3".
-  Call `name_objects({{"block": 2, "cavity": 7}})` once (name -> id) and
-  every text below uses your names; keep the mapping in `MEMORY.md`.
-- **Looking.** `print(describe_scene())` lists the objects of the current
-  frame and the relations that hold: `contact`, `overlap`, `inside`,
-  `above`/`below`/`left`/`right`, `aligned_row`/`aligned_col`,
-  `same_color`, `same_shape`, and the rotation or flip that turns one
-  object into another (`rot90`, `flip_h`, ...). Never print the raw
-  `scene()` dict; use its boolean matrices (`scene(grid, tracker)["relations"]["contact"][i, j]`)
-  in code.
-- **Changes.** `scene_diff(before, after)["text"]` says what a step did in
-  these terms: `moved block by (0,5); now contact(block, cavity)`,
-  `recolored tile_3 [9]->[8]`, `resized bar 40->38 cells`. It is also what
-  `verify_world_model` puts in each failure's `relations` and what
-  `simulate_plan` prints per step: read it to see WHICH object your rule
-  got wrong, not only which cells.
-- **How to use it.** State a mechanic in relation terms first ("A4 moves
-  block right by 5 until contact(block, wall)"), then write the pixel rule
-  `world_model_action4` and verify it. State the objective as a relation
-  too ("win = inside(block, cavity)", "all slots same_shape as their
-  target"), write `is_won` from that, and let `plan` search for it; a probe
-  plan from `plan` already heads for states that create a new relation.
+- `false_positives` > 0: it fired where the game did not clear a level. The
+  condition is TOO LOOSE, its predicted wins are fake, and `plan` will not
+  aim at them until you narrow it. Read `predicate_failures` for the steps
+  it fired on and add what those grids lack.
+- `false_negatives` > 0: a level cleared and it did not notice. TOO STRICT:
+  drop the clause the win frame violates.
+- both zero with `checked` > 0: nothing on the record contradicts it. That
+  is not proof — with one recorded win it is still one coincidence away —
+  but it is enough to plan on.
+
+The loop, every turn: read **Win conditions** from `MEMORY.md`, set `is_won`
+to the best surviving candidate, run `verify_world_model`, then
+`update_memory` with what the two counters just told you — narrowed,
+widened, or ruled out. Do that write immediately, not at the end of the
+turn. A candidate that survives a turn with more frames behind it is
+stronger than one that survived a turn with fewer; a candidate that has
+just gained a false positive is dead, so delete it rather than tuning it
+twice.
+
+When you reach what looks like the goal and nothing happens, the win
+depends on something `is_won` ignores: `diff_grid` the frames around the
+near miss and add the region that differs.
 
 ## Hints
 
-- Never act blindly. Every action must carry a stated hypothesis and a prediction of its result; if \
-you cannot predict what an action will do, work it out in python first, or take exactly one deliberate \
-probe. Firing a burst of actions to see what happens is not exploration an \
-action taken without a prediction is a wasted action and a failure of process.
+- Every action carries a stated hypothesis and a prediction of its result. That is one sentence of \
+work, not a research project: write the prediction, play the probe, compare. The failure to avoid is \
+firing a burst of actions with no prediction — not acting at all. A turn that ends with no action \
+played has bought no evidence, and evidence is the only thing that ends the run.
 - Do all spatial work in python using `run_python_code` to parse boards, inspect changes, locate objects, \
 and count cells. Never eyeball full 64x64 boards; boards at full scale are easy to misread.
 - Form explicit hypotheses about what each action does and what the goal is; test the cheapest discriminating 
 check next prefer a computation to a live action submitted whenever one can separate your hypotheses. 
 When evidence contradicts a hypothesis, drop it — do not lock in early.
-- Hypotheses are cheap to test against history and expensive to test with actions. Before building a \
-plan on a hypothesis, verify it with `verify_world_model`: check that it reproduces every relevant recorded frame.
-- Reaching what looks like the goal without winning means the win depends on something \
-`is_won` ignores. Before probing again, use `diff_grid` on the recorded frames around the near-miss: \
-the regions that differ are the candidates for that hidden variable; add the relevant one to `is_won`.
+- Test a hypothesis against the history first: `verify_world_model` checks it against every recorded \
+frame for free. But the history answers only questions it already contains. The moment two hypotheses \
+predict the same thing on every recorded frame, no further analysis can separate them and the only \
+move left is the probe that splits them. Recognise that moment early — a second pass over frames you \
+have already read is the most expensive thing you can do with a turn.
+- A hypothesis you cannot separate from its rivals using the record is a hypothesis you must \
+buy evidence for: play the one action that splits them. Re-deriving what the frames already showed \
+is not caution, it is a wasted turn.
 - ALWAYS submit `plan(inputs["frames"], inputs["latest_frame"])`: it searches your verified world model \
 for the shortest path to a win, or to the nearest unseen state when no win is predicted. Before any submit run \
 `simulate_plan(the_plan)`: it tells whether the plan is predicted to clear the level and in how many steps, or \
@@ -350,7 +366,10 @@ Only the ids in `inputs["available_actions"]` are playable now.
 - Coordinates come from code, never from reading a render: use `find_objects`, `np.nonzero`, `np.argwhere` or `diff_grid` to get x/y and bboxes. Counting characters in a `render_grid` row to find a column is slow and error-prone; a render is only for a quick look at a region you have already located numerically.
 - The first level of a game is the easiest one, don't over complicate it. Once you understand the game mechanics
 and verified them with `verify_world_model` commit a final plan to finish the level.
-- The history starts with an EXPLORATION play: a few hundred curiosity-driven actions played without you, with level resets (`id` 0) whenever the game was lost, sometimes clearing levels by chance; then a FULL RESET (two `id` 0 in a row, `levels_completed` back to 0) started the play you are in now, the scored one, from level 1. Every recorded transition is evidence: verify your rules against all of them, and if the exploration cleared a level, its win frame is the ground truth for `is_won`.
+- Budget: spend at most the first third of your turns before the first probe is played. A model that
+is still being refined at two thirds is a model that will never be used; play the best plan you have,
+and let the frame it returns correct you.
+- Every recorded transition is evidence: verify your rules against all of them. If a level was ever cleared in the history, that win frame is ground truth for `is_won`: find it first (`levels_completed` going up) — before modelling the actions.
 - Frames are plain dicts, always read through `inputs`: `inputs["frames"]` (oldest first), `inputs["latest_frame"]`, `inputs["available_actions"]`. There is no bare `frames` or `latest_frame` name. A frame's `"frame"` field is a LIST of sub-frames (shape `(n, 64, 64)`), never a grid: the current grid is `frame["frame"][-1]`. Several sub-frames mean an ANIMATION, nothing more: a level clear plays one, but so does a death, a failed attempt or a level restart. The only win signals are `levels_completed` going up or `state == "WIN"`; on such a frame the grid the level was cleared on is `frame["frame"][0]`. An animation after which `levels_completed` is unchanged and the level is presented again from its start is a LOSS or a restart: the sequence you played was wrong, never conclude that the fields are unreliable. A frame dict looks like \
 `{{"frame": [<64x64 grid>, ...], "state": "NOT_FINISHED", "levels_completed": 0, "action_input": {{"id": 3, "data": {{}}}}, "available_actions": [1, 2, 3, 4]}}`; \
 `action_input` is the action that PRODUCED the frame (`id` 0 is RESET, ACTION6 carries `x`/`y` in `data`). \
@@ -1032,17 +1051,14 @@ def render_grid(grid, x0=0, y0=0, x1=None, y1=None):
     """Render a grid region as compact hexadecimal cell IDs.
 
     Args:
-        grid (array-like): Two-dimensional grid-like value whose cells are
-            colour IDs 0-15.
-        x0 (int): Inclusive left column of the region.
-        y0 (int): Inclusive top row of the region.
-        x1 (int | None): Inclusive right column. Defaults to the grid's last
-            column.
-        y1 (int | None): Inclusive bottom row. Defaults to the grid's last row.
+        grid (array-like): Two-dimensional grid of colour IDs 0-15.
+        x0 (int): Inclusive left column.
+        y0 (int): Inclusive top row.
+        x1 (int | None): Inclusive right column. Defaults to the last.
+        y1 (int | None): Inclusive bottom row. Defaults to the last.
 
     Returns:
-        str: Newline-delimited rows prefixed by row numbers. Cell values are
-        rendered as hexadecimal characters ``0``-``9`` and ``a``-``f``.
+        str: Rows prefixed by row number, cells as ``0``-``9`` / ``a``-``f``.
     """
     import numpy as np
     grid = np.asarray(grid)
@@ -1181,19 +1197,17 @@ def explain_frames(frames, last=10, unchanged=True):
 def background_color(grid, roi=None):
     """Return the most frequent colour in a grid or inclusive region.
 
-    This is only the DOMINANT background colour; a board's background is
-    often several colours (a checkerboard, a floor plus a frame, a sky over
-    ground). Use ``background_colors`` for the full set.
+    This is only the DOMINANT colour; use ``background_colors`` for the full
+    set, since a board's background is often several colours.
 
     Args:
         grid (array-like): Two-dimensional grid-like value.
-        roi (tuple[int, int, int, int] | None): Inclusive region of interest
-            ``(x0, y0, x1, y1)``, the same convention as ``render_grid`` and
-            ``find_objects``. Clamped to the grid. Defaults to the whole grid.
+        roi (tuple[int, int, int, int] | None): Inclusive
+            ``(x0, y0, x1, y1)``, clamped to the grid. Defaults to the whole
+            grid.
 
     Returns:
-        int: Most frequent colour ID. Ties follow NumPy's ascending value
-            order. Returns ``0`` for an empty grid or an empty region.
+        int: Most frequent colour ID; ``0`` for an empty grid or region.
     """
     import numpy as np
     grid = np.asarray(grid)
@@ -1215,27 +1229,23 @@ def background_color(grid, roi=None):
 def background_colors(grid, roi=None, min_share=0.2, edge_share=0.05):
     """Return every colour that behaves as background in a grid or region.
 
-    A background is often several colours: a checkerboard, a floor plus a
-    frame or a border, a sky over ground, a panel drawn in another shade. A
-    colour is background when it is the most frequent one, when it covers at
-    least ``min_share`` of the region, or when its largest connected area
-    covers at least ``edge_share`` of the region and touches two or more of
-    the region's edges (a frame, a strip, a half of the board).
+    A colour is background when it is the most frequent, when it covers
+    ``min_share`` of the region, or when its largest connected area covers
+    ``edge_share`` and touches two or more region edges.
 
     Args:
         grid (array-like): Two-dimensional grid-like value.
-        roi (tuple[int, int, int, int] | None): Inclusive region of interest
-            ``(x0, y0, x1, y1)``, the same convention as ``render_grid`` and
-            ``find_objects``. Clamped to the grid. Defaults to the whole grid.
-        min_share (float): Fraction of the region's cells above which a
-            colour counts as background regardless of shape.
-        edge_share (float): Fraction of the region's cells a single
-            connected area of a colour must cover, together with touching
-            at least two edges, to count as background.
+        roi (tuple[int, int, int, int] | None): Inclusive
+            ``(x0, y0, x1, y1)``, clamped to the grid. Defaults to the whole
+            grid.
+        min_share (float): Share of the region above which a colour counts
+            as background regardless of shape.
+        edge_share (float): Share one connected area must cover, while
+            touching two edges, to count as background.
 
     Returns:
         list[int]: Background colour IDs, most frequent first. Never empty
-            for a non-empty region: the dominant colour is always included.
+            for a non-empty region.
     """
     import numpy as np
     from scipy import ndimage
@@ -1275,547 +1285,33 @@ def background_colors(grid, roi=None, min_share=0.2, edge_share=0.05):
     return result
 
 
-D4_NAMES = ("id", "rot90", "rot180", "rot270", "flip_h", "flip_v", "transpose", "anti_transpose")
-
-
-@primitive(status="locked")
-def d4_apply(mask, name):
-    """Apply one of the 8 rotations/flips to a 2-D array.
-
-    Args:
-        mask (array-like): Two-dimensional array.
-        name (str): ``id``, ``rot90``, ``rot180``, ``rot270`` (counter-
-            clockwise, as ``np.rot90``), ``flip_h``, ``flip_v``,
-            ``transpose`` or ``anti_transpose``.
-
-    Returns:
-        np.ndarray: The transformed array.
-    """
-    import numpy as np
-    m = np.asarray(mask)
-    return {
-        "id": m, "rot90": np.rot90(m, 1), "rot180": np.rot90(m, 2), "rot270": np.rot90(m, 3),
-        "flip_h": np.fliplr(m), "flip_v": np.flipud(m), "transpose": m.T,
-        "anti_transpose": np.rot90(m, 2).T,
-    }[name]
-
-
-@primitive(status="locked")
-def d4_table():
-    """Composition table of the 8 rotations/flips.
-
-    Returns:
-        tuple: ``(names, compose, inverse)``: ``names`` the 8 transform
-            names in index order, ``compose[a, b]`` the index of "apply
-            ``b`` then ``a``", ``inverse[a]`` the index of the inverse of
-            ``a``. Computed on a small asymmetric array, so it is exact.
-    """
-    import numpy as np
-    names = ("id", "rot90", "rot180", "rot270", "flip_h", "flip_v", "transpose", "anti_transpose")
-    probe = np.arange(6).reshape(2, 3)
-    images = [d4_apply(probe, n) for n in names]
-    def index_of(arr):
-        for i, im in enumerate(images):
-            if im.shape == arr.shape and np.array_equal(im, arr):
-                return i
-        raise ValueError("not a D4 image")
-    compose = np.array([[index_of(d4_apply(d4_apply(probe, names[b]), names[a])) for b in range(8)] for a in range(8)])
-    inverse = np.array([int(np.nonzero(compose[a] == 0)[0][0]) for a in range(8)])
-    return names, compose, inverse
-
-
-@primitive(status="locked")
-def shape_signature(mask):
-    """Name a boolean mask's shape up to rotation and flip.
-
-    Args:
-        mask (array-like): Two-dimensional boolean mask (an object's
-            ``mask``).
-
-    Returns:
-        tuple[str, str]: ``(shape_key, orientation)``: ``shape_key`` is
-            ``"<h>x<w>:<8 hex digits>"``, a hash of the lexicographically smallest of the 8
-            rotations/flips (two masks with the same key are the same shape,
-            possibly turned or mirrored), ``orientation`` the transform that
-            turns that canonical shape into ``mask``. Symmetric shapes have
-            several valid orientations; the first in D4 order is returned.
-    """
-    import numpy as np
-    m = np.asarray(mask, dtype=bool)
-    names, compose, inverse = d4_table()
-    best = None
-    for i, name in enumerate(names):
-        v = d4_apply(m, name)               # v = name(m)  =>  m = inverse(name)(v)
-        key = (v.shape, np.packbits(v).tobytes())
-        if best is None or key < best[0]:
-            best = (key, i)
-    import hashlib
-    (h, w), canon = best[0]
-    return f"{h}x{w}:{hashlib.blake2b(canon, digest_size=4).hexdigest()}", names[inverse[best[1]]]
-
-
-@primitive(status="locked")
-def track_objects(frames=None, latest_frame=None, background=None, connectivity=8, roi=None, max_jump=24.0):
-    """Give the objects of a history stable identities across frames.
-
-    Units are colour-connected components (``find_objects``), which never
-    fuse when things touch. Frame after frame, each unit is matched to a
-    live track of the same colour and shape by nearest centroid (a linear
-    assignment); an unmatched unit opens a new track, an unmatched track is
-    closed. Colour boundaries separate objects unless there is positive
-    evidence that units belong together: units that touch and MOVE BY THE
-    SAME OFFSET at the same step are one object (a two-colour sprite), and
-    so are a unit and the unit whose box contains it when they touch and
-    were never seen moving apart (a glyph on its tile, a badge). Side by
-    side neighbours that never moved together stay separate (panel tiles,
-    bars, a block and its wall). Each track's ``group`` is the id of its
-    object (the smallest track id in it); group ids are the row and column
-    order of every relation tensor built by ``scene``, so scenes of
-    different grids can be compared.
-
-    Args:
-        frames (list[dict] | None): Frame history, oldest first; defaults
-            to ``inputs["frames"]`` plus ``inputs["latest_frame"]``.
-        latest_frame (dict | None): Appended when not already last.
-        background (int | Iterable[int] | None): As in ``find_objects``.
-        connectivity (int): As in ``find_objects``; default 8.
-        roi (tuple | None): As in ``find_objects``.
-        max_jump (float): Largest centroid move (cells) still accepted as
-            the same object between consecutive frames.
-
-    Returns:
-        dict: ``tracks``: list indexed by track id of ``{"id", "colors",
-            "shape_key", "size", "centroid", "bbox" (last seen),
-            "first_step", "last_step", "alive", "moved", "movable" (same),
-            "group"}`` (``moved``: ever changed position
-            between frames; ``group``: the object id, see above);
-            ``per_step``: one ``{track_id: {"bbox", "centroid", "size"}}``
-            per frame (compact: printing the result is safe); ``params``:
-            the detection arguments, reused by ``scene``.
-    """
-    import numpy as np
-    from scipy.optimize import linear_sum_assignment
-    if frames is None:
-        frames = inputs["frames"]
-        if latest_frame is None:
-            latest_frame = inputs.get("latest_frame")
-    frames = list(frames)
-    if latest_frame is not None and (not frames or frames[-1] is not latest_frame):
-        frames.append(latest_frame)
-    grids = [np.asarray(f["frame"][-1]) for f in frames if f.get("frame")]
-    if background is None and grids:
-        background = background_colors(grids[0])
-    params = {"background": background, "connectivity": connectivity, "roi": roi}
-    from scipy import ndimage
-    tracks, per_step, parent = [], [], []
-    conflict = np.zeros((0, 0), dtype=bool)   # units seen moving independently
-    touched = np.zeros((0, 0), dtype=bool)    # units seen touching
-    comoved = np.zeros((0, 0), dtype=bool)    # touching units seen moving by the same offset
-    contained = np.zeros((0, 0), dtype=bool)  # touching units, one inside the other's box
-
-    def root(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for step, grid in enumerate(grids):
-        objects = find_objects(grid, **params)
-        assigned = assign_tracks(objects, tracks, max_jump)
-        placed, shifts = {}, {}
-        for obj, tid in zip(objects, assigned):
-            if tid is None:
-                tid = len(tracks)
-                tracks.append({"id": tid, "colors": obj["colors"], "shape_key": obj["shape_key"],
-                               "size": obj["size"], "centroid": obj["centroid"], "bbox": obj["bbox"],
-                               "first_step": step, "last_step": step, "alive": True,
-                               "moved": False, "movable": False, "group": tid})
-                parent.append(tid)
-            else:
-                t = tracks[tid]
-                d = (round(obj["centroid"][0] - t["centroid"][0], 2), round(obj["centroid"][1] - t["centroid"][1], 2))
-                if d != (0.0, 0.0):
-                    t["moved"] = t["movable"] = True
-                    shifts[tid] = d
-                t.update(centroid=obj["centroid"], size=obj["size"], bbox=obj["bbox"], shape_key=obj["shape_key"],
-                         colors=obj["colors"], last_step=step, alive=True)
-            placed[tid] = obj
-        for t in tracks:
-            if t["id"] not in placed:
-                t["alive"] = False
-        # which units touch in this frame, and which moved differently
-        ids = sorted(placed)
-        if len(ids) > 1:
-            h, w = grid.shape
-            masks = np.zeros((len(ids), h, w), dtype=bool)
-            for k, tid in enumerate(ids):
-                bx0, by0, bx1, by1 = placed[tid]["bbox"]
-                masks[k, by0:by1 + 1, bx0:bx1 + 1] = placed[tid]["mask"]
-            touch = (ndimage.binary_dilation(masks, structure=np.ones((1, 3, 3), dtype=bool)).reshape(len(ids), -1)
-                     @ masks.reshape(len(ids), -1).T) > 0
-            prev_alive = np.array([tracks[tid]["first_step"] < step for tid in ids])
-            move = np.array([shifts.get(tid, (0.0, 0.0)) for tid in ids], dtype=float)
-            both_prev = prev_alive[:, None] & prev_alive[None, :]
-            differ = (np.abs(move[:, None, :] - move[None, :, :]).sum(axis=2) > 0) & both_prev
-            moving = np.array([tid in shifts for tid in ids])
-            comove = ~differ & both_prev & moving[:, None] & moving[None, :]
-            box = np.array([placed[tid]["bbox"] for tid in ids], dtype=int)
-            x0, y0, x1, y1 = box.T
-            contains = ((x0[:, None] <= x0[None, :]) & (x1[:, None] >= x1[None, :]) &
-                        (y0[:, None] <= y1[None, :]) & (y1[:, None] >= y1[None, :]) &
-                        (y0[:, None] <= y0[None, :]))
-            contains = contains | contains.T
-            big = len(tracks)
-            if conflict.shape[0] < big:
-                for _ in range(1):
-                    grown = np.zeros((big, big), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
-                    grown = np.zeros((big, big), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
-                    grown = np.zeros((big, big), dtype=bool); grown[:comoved.shape[0], :comoved.shape[1]] = comoved; comoved = grown
-                    grown = np.zeros((big, big), dtype=bool); grown[:contained.shape[0], :contained.shape[1]] = contained; contained = grown
-            idx = np.array(ids)
-            conflict[np.ix_(idx, idx)] |= differ
-            touched[np.ix_(idx, idx)] |= touch
-            comoved[np.ix_(idx, idx)] |= comove & touch
-            contained[np.ix_(idx, idx)] |= contains & touch
-        per_step.append({tid: {"bbox": u["bbox"], "centroid": u["centroid"], "size": u["size"]} for tid, u in placed.items()})
-    n = len(tracks)
-    if conflict.shape[0] < n:
-        grown = np.zeros((n, n), dtype=bool); grown[:conflict.shape[0], :conflict.shape[1]] = conflict; conflict = grown
-        grown = np.zeros((n, n), dtype=bool); grown[:touched.shape[0], :touched.shape[1]] = touched; touched = grown
-        grown = np.zeros((n, n), dtype=bool); grown[:comoved.shape[0], :comoved.shape[1]] = comoved; comoved = grown
-        grown = np.zeros((n, n), dtype=bool); grown[:contained.shape[0], :contained.shape[1]] = contained; contained = grown
-    together = (comoved | contained) & ~conflict
-    for a, b in zip(*np.nonzero(np.triu(together, 1))):
-        ra, rb = root(int(a)), root(int(b))
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
-    for t in tracks:
-        t["group"] = root(t["id"])
-    return {"tracks": tracks, "per_step": per_step, "params": params}
-
-
-@primitive(status="locked")
-def assign_tracks(objects, tracks, max_jump=24.0):
-    """Match detected units to live tracks, one-to-one, by proximity; a
-    changed shape, size or colour (a bar that shrinks, a sprite half hidden,
-    a tile that toggles colour) costs a little but keeps the identity. Used
-    by ``track_objects`` and ``scene``.
-
-    Args:
-        objects (list[dict]): ``find_objects(..., merge=True)`` output.
-        tracks (list[dict]): ``track_objects``'s ``tracks``.
-        max_jump (float): Largest accepted centroid distance.
-
-    Returns:
-        list[int | None]: For each object its track id, or None.
-    """
-    import numpy as np
-    from scipy.optimize import linear_sum_assignment
-    live = [t for t in tracks if t["alive"]]
-    if not objects or not live:
-        return [None] * len(objects)
-    oc = np.array([o["centroid"] for o in objects], dtype=float)
-    tc = np.array([t["centroid"] for t in live], dtype=float)
-    dist = np.hypot(oc[:, None, 0] - tc[None, :, 0], oc[:, None, 1] - tc[None, :, 1])
-    same_color = np.array([[o["colors"] == t["colors"] for t in live] for o in objects])
-    same_shape = np.array([[o["shape_key"] == t["shape_key"] for t in live] for o in objects])
-    osz = np.array([o["size"] for o in objects], dtype=float)
-    tsz = np.array([t["size"] for t in live], dtype=float)
-    size_cost = 4.0 * np.abs(np.log((osz[:, None] + 1) / (tsz[None, :] + 1)))
-    # a recoloured object (a tile toggling colour) keeps its identity at a price
-    cost = dist + np.where(same_shape, 0.0, 6.0) + size_cost + np.where(same_color, 0.0, 10.0)
-    rows, cols = linear_sum_assignment(cost)
-    out = [None] * len(objects)
-    for r, c in zip(rows, cols):
-        if cost[r, c] <= max_jump + 12.0:
-            out[r] = live[c]["id"]
-    return out
-
-
-@primitive(status="locked")
-def scene(grid, tracker=None, background=None, connectivity=8, roi=None):
-    """Objects of a grid, placed in a tracker's id space, and their relations.
-
-    The abstract state next to the pixel one: which object is where, and
-    the core relations between them as one boolean matrix each, rows and
-    columns in object-id order so scenes of different grids (recorded or
-    predicted) line up cell for cell. Objects are the tracker's groups:
-    touching colour units that were never seen moving independently (a
-    two-colour sprite is one object, a car and the wall it touches are two).
-
-    Args:
-        grid (array-like | dict): A grid, or a frame dict (its last grid).
-        tracker (dict | None): ``track_objects`` output; None runs it on
-            ``inputs`` (the recorded history).
-        background, connectivity, roi: As in ``find_objects``; default to
-            the tracker's.
-
-    Returns:
-        dict: ``ids`` (object ids present; units of no known track get new
-            ids after the tracker's), ``names`` ``{id: label}`` (the name
-            from ``name_objects`` or ``#id``), ``objects`` ``{id: object}`` with
-            ``colors``, ``cells``, ``size``, ``bbox``, ``mask`` (full-grid
-            boolean), ``centroid``, ``shape_key``, ``orientation``, ``units``
-            (track ids); ``relations`` ``{name: bool array (N, N)}``, row =
-            subject: ``contact`` (touching, 8-neighbourhood, not
-            overlapping), ``overlap``, ``inside`` (i's box within j's),
-            ``above``/``below``/``left``/``right`` (boxes disjoint along that
-            axis), ``aligned_row``/``aligned_col`` (box ranges overlap on y /
-            on x), ``same_color``, ``same_shape``, and, where ``same_shape``:
-            ``same_orientation``, ``rot90``, ``rot180``, ``rot270``,
-            ``flip_h``, ``flip_v``, ``transpose``, ``anti_transpose`` (the
-            transform turning i into j; symmetric shapes report the first
-            valid one); ``attributes`` ``{name: array (N,)}``:
-            ``orientation`` (D4 name), ``horizontal``, ``vertical``,
-            ``square`` (box aspect), ``movable`` (any unit of the object
-            ever moved in the history).
-    """
-    import numpy as np
-    from scipy import ndimage
-    if isinstance(grid, dict):
-        grid = grid["frame"][-1]
-    grid = np.asarray(grid)
-    if tracker is None:
-        tracker = track_objects(background=background, connectivity=connectivity, roi=roi)
-    params = dict(tracker.get("params") or {})
-    if background is not None:
-        params["background"] = background
-    units = find_objects(grid, **params)
-    tracks = tracker["tracks"]
-    assigned = assign_tracks(units, [dict(t, alive=True) for t in tracks], max_jump=1e9)
-    by_id = {t["id"]: t for t in tracks}
-    next_id = len(tracks)
-    members = {}
-    for unit, tid in zip(units, assigned):
-        if tid is None:
-            tid, next_id = next_id, next_id + 1
-            gid = tid
-        else:
-            gid = by_id[tid]["group"]
-        members.setdefault(gid, []).append((tid, unit))
-    ids = sorted(members)
-    h, w = grid.shape
-    n = len(ids)
-    if n == 0:
-        return {"ids": ids, "objects": {}, "relations": {}, "attributes": {}}
-    masks = np.zeros((n, h, w), dtype=bool)
-    objects = {}
-    for k, gid in enumerate(ids):
-        for tid, unit in members[gid]:
-            bx0, by0, bx1, by1 = unit["bbox"]
-            masks[k, by0:by1 + 1, bx0:bx1 + 1] |= unit["mask"]
-        ys, xs = np.nonzero(masks[k])
-        bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-        local = masks[k, bbox[1]:bbox[3] + 1, bbox[0]:bbox[2] + 1]
-        shape_key, orientation = shape_signature(local)
-        objects[gid] = {
-            "colors": sorted({c for _, u in members[gid] for c in u["colors"]}),
-            "cells": [(int(x), int(y)) for y, x in zip(ys, xs)],
-            "size": int(masks[k].sum()),
-            "bbox": bbox,
-            "mask": masks[k],
-            "centroid": (float(xs.mean()), float(ys.mean())),
-            "shape_key": shape_key,
-            "orientation": orientation,
-            "units": [tid for tid, _ in members[gid]],
-        }
-    objs = [objects[i] for i in ids]
-    box = np.array([o["bbox"] for o in objs], dtype=int)
-    x0, y0, x1, y1 = box.T
-    flat = masks.reshape(n, -1)
-    overlap = (flat @ flat.T) > 0
-    dilated = ndimage.binary_dilation(masks, structure=np.ones((1, 3, 3), dtype=bool)).reshape(n, -1)
-    touch = (dilated @ flat.T) > 0
-    eye = np.eye(n, dtype=bool)
-    rel = {}
-    rel["overlap"] = overlap & ~eye
-    rel["contact"] = touch & ~overlap & ~eye
-    rel["inside"] = ((x0[:, None] >= x0[None, :]) & (x1[:, None] <= x1[None, :]) &
-                     (y0[:, None] >= y0[None, :]) & (y1[:, None] <= y1[None, :]) & ~eye)
-    rel["left"] = x1[:, None] < x0[None, :]
-    rel["right"] = x0[:, None] > x1[None, :]
-    rel["above"] = y1[:, None] < y0[None, :]
-    rel["below"] = y0[:, None] > y1[None, :]
-    rel["aligned_row"] = (y0[:, None] <= y1[None, :]) & (y0[None, :] <= y1[:, None]) & ~eye
-    rel["aligned_col"] = (x0[:, None] <= x1[None, :]) & (x0[None, :] <= x1[:, None]) & ~eye
-    colours = np.array([",".join(map(str, o["colors"])) for o in objs])
-    shapes = np.array([o["shape_key"] for o in objs])
-    rel["same_color"] = (colours[:, None] == colours[None, :]) & ~eye
-    same_shape = (shapes[:, None] == shapes[None, :]) & ~eye
-    rel["same_shape"] = same_shape
-    names, compose, inverse = d4_table()
-    orient = np.array([names.index(o["orientation"]) for o in objs])
-    relative = compose[orient[None, :], inverse[orient][:, None]]        # j = T_j . T_i^-1 (i)
-    for k, name in enumerate(names):
-        rel["same_orientation" if name == "id" else name] = same_shape & (relative == k)
-    width, height = x1 - x0 + 1, y1 - y0 + 1
-    attributes = {
-        "orientation": np.array([o["orientation"] for o in objs]),
-        "horizontal": width > height,
-        "vertical": height > width,
-        "square": width == height,
-        "movable": np.array([any(by_id.get(t, {}).get("moved", False) for t in o["units"]) for o in objs]),
-    }
-    return {"ids": ids, "names": {i: object_label(i) for i in ids}, "objects": objects,
-            "relations": rel, "attributes": attributes}
-
-
-@primitive(status="locked")
-def name_objects(names=None):
-    """Give tracked objects names; every relational text then uses them.
-
-    The tracker identifies objects by id (``#2``); you think in "block",
-    "cavity", "slot_3". Record the mapping once and ``scene``,
-    ``scene_diff``, ``verify_world_model`` failures and ``simulate_plan``
-    steps print ``block`` instead of ``#2``. The mapping lives in the
-    sandbox and persists across snippets of this run; write it into
-    ``/MEMORY.md`` too, so the next run can restore it.
-
-    Args:
-        names (dict | None): ``{"name": track_id, ...}`` to add or update
-            (a name given to a new id moves; ``None`` value removes the
-            name). ``None`` only returns the current mapping.
-
-    Returns:
-        dict: The current mapping ``{"name": track_id}``.
-    """
-    registry = globals().setdefault("OBJECT_NAMES", {})
-    for name, tid in (names or {}).items():
-        if tid is None:
-            registry.pop(str(name), None)
-        else:
-            registry[str(name)] = int(tid)
-    return dict(registry)
-
-
-@primitive(status="locked")
-def object_label(track_id):
-    """The name given to a track id by ``name_objects``, else ``#<id>``.
-
-    Args:
-        track_id (int): Track id.
-
-    Returns:
-        str: The label used in relational texts.
-    """
-    registry = globals().get("OBJECT_NAMES") or {}
-    for name, tid in registry.items():
-        if tid == int(track_id):
-            return name
-    return f"#{int(track_id)}"
-
-
-@primitive(status="locked")
-def scene_diff(before, after, tracker=None, background=None, connectivity=8, roi=None):
-    """What changed between two grids, in objects and relations.
-
-    Args:
-        before (array-like | dict): Grid or frame before a transition.
-        after (array-like | dict): Grid or frame after it.
-        tracker, background, connectivity, roi: As in ``scene``.
-
-    Returns:
-        dict: ``moved`` ``{id: (dx, dy)}`` (centroid shift of objects in
-            both scenes), ``resized`` ``{id: (cells_before, cells_after)}``
-            (a bar or budget that grows or shrinks), ``reshaped`` (same
-            size, different shape), ``recolored`` ``{id: (colors_before,
-            colors_after)}`` (a tile that toggles), ``appeared`` and
-            ``vanished`` (ids),
-            ``relations_added`` and ``relations_removed`` as
-            ``[(relation, i, j), ...]`` over the objects present in both,
-            and ``text``, one line summarising all of it (``"no change"``
-            when nothing differs).
-    """
-    import numpy as np
-    if tracker is None:
-        tracker = track_objects(background=background, connectivity=connectivity, roi=roi)
-    a = scene(before, tracker, background, connectivity, roi)
-    b = scene(after, tracker, background, connectivity, roi)
-    ids_a, ids_b = set(a["ids"]), set(b["ids"])
-    common = sorted(ids_a & ids_b)
-    moved, resized, reshaped, recolored = {}, {}, [], {}
-    for i in common:
-        oa, ob = a["objects"][i], b["objects"][i]
-        d = (int(round(ob["centroid"][0] - oa["centroid"][0])), int(round(ob["centroid"][1] - oa["centroid"][1])))
-        if oa["colors"] != ob["colors"]:
-            recolored[i] = (oa["colors"], ob["colors"])
-        if oa["size"] != ob["size"]:
-            resized[i] = (oa["size"], ob["size"])
-        elif oa["shape_key"] != ob["shape_key"]:
-            reshaped.append(i)
-        elif d != (0, 0):
-            moved[i] = d
-    ia = np.array([a["ids"].index(i) for i in common], dtype=int)
-    ib = np.array([b["ids"].index(i) for i in common], dtype=int)
-    added, removed = [], []
-    for name in a["relations"]:
-        ra = a["relations"][name][np.ix_(ia, ia)]
-        rb = b["relations"][name][np.ix_(ib, ib)]
-        for r, c in zip(*np.nonzero(rb & ~ra)):
-            added.append((name, common[r], common[c]))
-        for r, c in zip(*np.nonzero(ra & ~rb)):
-            removed.append((name, common[r], common[c]))
-    L = object_label
-    parts = []
-    if moved:
-        parts.append("moved " + ", ".join(f"{L(i)} by ({dx},{dy})" for i, (dx, dy) in moved.items()))
-    if recolored:
-        parts.append("recolored " + ", ".join(f"{L(i)} {a_}->{b_}" for i, (a_, b_) in recolored.items()))
-    if resized:
-        parts.append("resized " + ", ".join(f"{L(i)} {a_}->{b_} cells" for i, (a_, b_) in resized.items()))
-    if reshaped:
-        parts.append("reshaped " + ", ".join(L(i) for i in reshaped))
-    if ids_b - ids_a:
-        parts.append("appeared " + ", ".join(L(i) for i in sorted(ids_b - ids_a)))
-    if ids_a - ids_b:
-        parts.append("vanished " + ", ".join(L(i) for i in sorted(ids_a - ids_b)))
-    if added:
-        parts.append("now " + ", ".join(f"{n}({L(i)},{L(j)})" for n, i, j in added[:8]) + (" ..." if len(added) > 8 else ""))
-    if removed:
-        parts.append("no longer " + ", ".join(f"{n}({L(i)},{L(j)})" for n, i, j in removed[:8]) + (" ..." if len(removed) > 8 else ""))
-    return {"moved": moved, "resized": resized, "reshaped": reshaped, "recolored": recolored,
-            "appeared": sorted(ids_b - ids_a), "vanished": sorted(ids_a - ids_b),
-            "relations_added": added, "relations_removed": removed,
-            "text": "; ".join(parts) if parts else "no change"}
-
-
 @primitive(status="locked")
 def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, color=None, merge=False):
     """Extract colour-connected components from a grid.
 
     Args:
         grid (array-like): Two-dimensional grid-like value.
-        background (int | Iterable[int] | None): Colour, or several
-            colours, to exclude. If omitted, uses ``background_colors`` of
-            the region being searched, so a multi-colour background (a
-            checkerboard, a floor plus a frame, a sky over ground) is
-            excluded as a whole. Pass a single colour to keep the other
-            background colours as objects.
-        connectivity (int): ``4`` for edge adjacency or ``8`` for edge and
-            corner adjacency.
-        colors (Iterable[int] | None): Optional colour IDs to retain before
-            component extraction.
-        roi (tuple[int, int, int, int] | None): Inclusive region of interest
-            ``(x0, y0, x1, y1)``, the same convention as ``render_grid``.
-            Detection runs on that crop only; components touching the ROI
-            edge are clipped to it. Defaults to the whole grid.
-        color (int | None): Shorthand for ``colors=[color]``: keep only
-            components of this one colour.
-        merge (bool): ``True`` clusters touching non-background cells
-            regardless of colour, so a two-colour sprite or a glyph on its
-            tile is one object (``color`` is then its dominant colour and
-            ``colors`` lists all of them). ``False`` (default) keeps one
-            object per colour-connected component.
+        background (int | Iterable[int] | None): Colour(s) to exclude.
+            Defaults to ``background_colors`` of the searched region, so a
+            multi-colour background is excluded as a whole; pass one colour
+            to keep the others as objects.
+        connectivity (int): ``4`` for edge adjacency, ``8`` to include
+            corners.
+        colors (Iterable[int] | None): Colour IDs to retain before
+            extraction.
+        roi (tuple[int, int, int, int] | None): Inclusive
+            ``(x0, y0, x1, y1)``; components are clipped to it. Defaults to
+            the whole grid.
+        color (int | None): Shorthand for ``colors=[color]``.
+        merge (bool): ``True`` clusters touching non-background cells across
+            colours, so a two-colour sprite is one object. Defaults to
+            ``False``, one object per colour-connected component.
 
     Returns:
-        list[dict]: Object dictionaries ordered by decreasing size. Each
-            dictionary has ``color``, ``cells``, ``size``, inclusive ``bbox``,
-            local boolean ``mask``, ``centroid``, ``center``, ``radius``,
-            all in full-grid coordinates even when ``roi`` is given, plus
-            ``colors`` (sorted colour list), ``shape_key`` (the mask's
-            shape up to rotation and flip, see ``shape_signature``) and
-            ``orientation`` (the D4 transform from that canonical shape to
-            this one).
+        list[dict]: Objects by decreasing size, each with ``color``,
+            ``colors``, ``cells``, ``size``, inclusive ``bbox``, local
+            ``mask``, ``centroid``, ``center`` and ``radius``, in full-grid
+            coordinates even under ``roi``.
     """
     import numpy as np
     from scipy import ndimage
@@ -1852,7 +1348,6 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
             bbox = (box[1].start + ox, box[0].start + oy,
                     box[1].stop - 1 + ox, box[0].stop - 1 + oy)
             values, counts = np.unique(grid[box][mask], return_counts=True)
-            shape_key, orientation = shape_signature(mask)
             objects.append({
                 "color": int(values[np.argmax(counts)]) if colour is None else colour,
                 "colors": [int(v) for v in values],
@@ -1863,8 +1358,6 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
                 "centroid": (float(xs.mean() + bbox[0]), float(ys.mean() + bbox[1])),
                 "center": ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2),
                 "radius": float(np.hypot(mask.shape[1], mask.shape[0]) / 2),
-                "shape_key": shape_key,
-                "orientation": orientation,
             })
     return sorted(objects, key=lambda o: -o["size"])
 
@@ -1873,17 +1366,17 @@ def find_objects(grid, background=None, connectivity=4, colors=None, roi=None, c
 def is_won(grid):
     """Determine whether a grid shows the current level completed.
 
-    Level completion is what the recorded frames signal with an increased
-    ``levels_completed`` (or a ``"WIN"`` state on the last level).
+    Completion is what the frames signal with a rise in
+    ``levels_completed``, or a ``"WIN"`` state on the last level.
 
     Args:
         grid (np.ndarray): Two-dimensional NumPy grid, recorded or predicted.
 
     Returns:
-        bool: ``True`` exactly for level-completing grids, ``False`` otherwise.
+        bool: ``True`` exactly for level-completing grids.
 
     Raises:
-        NotImplementedError: Until a game-specific rule has been inferred and
+        NotImplementedError: Until a game-specific rule is written and
             verified against recorded winning and non-winning frames.
     """
     raise NotImplementedError(
@@ -1895,22 +1388,19 @@ def is_won(grid):
 def is_game_over(grid):
     """Determine whether a grid is a losing state.
 
-    A losing state is what the recorded frames signal with a ``"GAME_OVER"``
-    state.
+    A loss is what the frames signal with a ``"GAME_OVER"`` state. An edge
+    strip advancing on most steps may be a timer; include it when it
+    separates losing grids.
 
     Args:
         grid (np.ndarray): Two-dimensional NumPy grid, recorded or predicted.
 
     Returns:
-        bool: ``True`` exactly for losing grids and ``False`` otherwise.
+        bool: ``True`` exactly for losing grids.
 
     Raises:
-        NotImplementedError: Until a game-specific rule has been inferred and
+        NotImplementedError: Until a game-specific rule is written and
             verified against recorded losing and non-losing frames.
-
-    Notes:
-        An edge strip that advances on most steps may encode a timer or step
-        budget. Include it when it distinguishes losing grids.
     """
     raise NotImplementedError(
         "is_game_over(grid) is not written yet."
@@ -1921,11 +1411,10 @@ def is_game_over(grid):
 def world_model_action0(grid):
     """Predict the grid after RESET: the current level's start grid.
 
-    A RESET restarts the current level and costs one action; what it shows
-    is ``inputs["level_start"]``, which the harness keeps up to date, so this
-    rule never needs writing. A RESET played when nothing has been played
-    since the level started, or after a WIN, restarts the whole game
-    instead (back to level 1) and is not modelled here.
+    RESET restarts the current level for one action and shows
+    ``inputs["level_start"]``, so this rule never needs writing. A RESET with
+    nothing played since the level started, or after a WIN, restarts the
+    whole game and is not modelled here.
 
     Args:
         grid (np.ndarray): Current two-dimensional NumPy grid (ignored).
@@ -2085,22 +1574,19 @@ def world_model(grid, action, x=None, y=None):
 
     Args:
         grid (np.ndarray): Current two-dimensional NumPy grid.
-        action (int): Action id 1-7, as in a frame's ``action_input["id"]``;
-            ACTION6 is the click.
-        x (int | None): Click column. Required only for action 6.
-        y (int | None): Click row. Required only for action 6.
+        action (int): Action id 1-7; ACTION6 is the click.
+        x (int | None): Click column, for action 6 only.
+        y (int | None): Click row, for action 6 only.
 
     Returns:
-        dict: Dictionary with the complete predicted ``grid`` and a ``state``
-        of ``"WIN"`` (the level is completed), ``"GAME_OVER"``,
-        ``"NOT_FINISHED"``, or ``"UNKNOWN"`` when ``is_won`` or
-        ``is_game_over`` is not written yet and neither fired.
+        dict: ``grid`` (complete predicted grid) and ``state``: ``"WIN"``,
+            ``"GAME_OVER"``, ``"NOT_FINISHED"``, or ``"UNKNOWN"`` when
+            neither predicate is written yet and neither fired.
 
     Raises:
-        ValueError: If the action is unknown, click coordinates are missing,
-            or coordinates are supplied for a non-click action.
-        NotImplementedError: If the selected action rule has not yet been
-            implemented.
+        ValueError: Unknown action, missing click coordinates, or
+            coordinates given for a non-click action.
+        NotImplementedError: The action's rule is not written yet.
     """
     action = int(action)
     if action == 6:
@@ -2147,61 +1633,36 @@ def world_model(grid, action, x=None, y=None):
 
 
 @primitive(status="locked")
-def verify_world_model(frames=None, latest_frame=None, relations=True):
-    """Check the current world model against every recorded transition.
+def verify_world_model(frames=None, latest_frame=None):
+    """Check the world model and the predicates against every recorded frame.
 
-    ``verify_world_model()`` checks ``inputs["frames"]``;
-    ``verify_world_model(frames, latest_frame)`` takes the same arguments
-    as ``plan`` (``latest_frame`` is appended when it is not already last).
-    With ``relations`` (default) each failure also carries ``relations``:
-    what differs between the predicted and the actual grid in object terms
-    (``scene_diff``: which object is misplaced, which contact or alignment
-    the rules got wrong), for the first ten failures.
-
-    Two independent checks run over the frames with a non-empty grid:
-
-    - Transitions: each recorded step is replayed with ``world_model`` from
-      its predecessor, and the predicted grid and state are compared with
-      the recorded frame.
-    - Predicates: ``is_won`` and ``is_game_over`` are evaluated on every
-      recorded grid itself, so they are checked even where the action rule
-      is missing or wrong. A frame counts as won when its
-      ``levels_completed`` exceeds the previous frame's or its state is
-      ``"WIN"``; as lost when its state is ``"GAME_OVER"``.
+    Transitions are replayed with ``world_model`` from their predecessor;
+    ``is_won`` and ``is_game_over`` are evaluated on the recorded grids
+    themselves, so they are judged even where an action rule is missing. A
+    frame counts as won when ``levels_completed`` rises or its state is
+    ``"WIN"``, lost when its state is ``"GAME_OVER"``. A level-clearing frame
+    is judged on its first sub-frame. Reset actions are skipped, and a rule
+    raising ``NotImplementedError`` is reported as unknown, not as a failure.
 
     Args:
-        frames (list[dict]): Ordered frame observations. Each non-empty grid
-            after the first is compared with its predecessor using the later
-            frame's action and optional click coordinates.
+        frames (list[dict]): Frames, oldest first. Defaults to
+            ``inputs["frames"]``.
+        latest_frame (dict | None): Appended when not already last.
 
     Returns:
-        dict: Verification report containing:
-
-        - ``checked``, ``passed``, and ``failed`` transition counts.
-        - ``failures`` with each failing step's action, up to 20 wrong cells,
-          and an optional ``(predicted_state, actual_state)`` pair.
-        - ``predicate_failures`` with each frame where ``is_won`` or
-          ``is_game_over`` disagrees with the truth: ``step`` (index into
-          the non-empty frames), ``predicate``, ``predicted``, ``actual``.
-        - ``unknown`` mapping unimplemented action ids, and the names
-          ``"is_won"`` / ``"is_game_over"`` when those are unimplemented,
-          to their exception messages.
-        - ``ignored_cells``: ``strip``, the cells of a border band (3 rows
-          or columns from an edge) that change on at least half of the
-          recorded steps, i.e. a timer or step budget; ``systematic``, up
-          to 64 cells wrong in at least 80% of the failing steps, i.e. a
-          decoration or HUD detail the rules get wrong by a constant.
-          Neither counts as a failure: the rules are judged on gameplay
-          cells only. Fix a systematic set once, or leave it.
-        - ``uncertainty`` mapping offered action ids to smoothed estimated
-          error rates ``plan`` discounts rollouts by.
-
-    Notes:
-        Reset actions are ignored. A rule that raises ``NotImplementedError``
-        is reported as unknown rather than counted as a failed prediction.
-        A level-clearing frame is checked on its first sub-frame, the grid
-        on which the level was completed; its last sub-frame is already the
-        next level's start.
+        dict: ``checked`` / ``passed`` / ``failed`` transition counts;
+            ``failures`` (per failing step: action, up to 20 wrong cells,
+            optional state pair); ``predicate_failures`` (per disagreeing
+            frame: ``step``, ``predicate``, ``predicted``, ``actual``);
+            ``predicate_reliability`` per predicate with ``checked``,
+            ``false_positives`` (fired where the game did not agree) and
+            ``false_negatives`` (missed a real one) — a non-zero
+            ``false_positives`` on ``is_won`` means it is too loose, and
+            ``plan`` will not aim at the wins it predicts; ``unknown``
+            (unimplemented rules to their messages); ``ignored_cells`` with
+            ``strip`` (a border timer band) and ``systematic`` (cells wrong
+            by a constant), neither counted as failures; ``uncertainty``,
+            per-action error rates ``plan`` discounts rollouts by.
     """
     import numpy as np
     if frames is None:
@@ -2212,7 +1673,7 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
     actions = range(1, 8)
     shown = [frame for frame in frames if frame.get("frame")]
     checked, passed, failures, unknown = 0, 0, [], {}
-    counts = {action: [0, 0] for action in actions}  # checked, failed
+    counts = {action: [0, 0] for action in actions}
 
     def truth(previous, current):
         levels = current.get("levels_completed") or 0
@@ -2221,11 +1682,9 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
         over = current.get("state") == "GAME_OVER"
         return "WIN" if won else "GAME_OVER" if over else "NOT_FINISHED"
 
-    # Predicates, on the recorded grids themselves.
-    # A level-clearing frame carries several sub-frames and its last one is
-    # already the next level's start, so both checks below look at its first
-    # sub-frame, the grid on which the level was completed.
     predicate_failures = []
+    reliability = {name: {"checked": 0, "false_positives": 0, "false_negatives": 0}
+                   for name in ("is_won", "is_game_over")}
     for index, current in enumerate(shown):
         previous = shown[index - 1] if index else None
         actual = truth(previous, current)
@@ -2242,16 +1701,17 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
             except NotImplementedError as exc:
                 unknown[name] = str(exc)
                 continue
-            if predicted != (actual == positive):
+            truth_here = actual == positive
+            reliability[name]["checked"] += 1
+            if predicted != truth_here:
+                reliability[name]["false_positives" if predicted else "false_negatives"] += 1
                 predicate_failures.append({
                     "step": index,
                     "predicate": name,
                     "predicted": predicted,
-                    "actual": actual == positive,
+                    "actual": truth_here,
                 })
 
-    # HUD cells: a timer or step-budget strip along the border changes on
-    # most recorded steps whatever the action; the rules are not judged on it.
     changes = []
     for previous, current in zip(shown, shown[1:]):
         a = np.asarray(previous["frame"][-1], dtype=np.int64)
@@ -2270,7 +1730,6 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
             if col_rate[c] >= 0.5:
                 strip |= {(int(c), int(y)) for y in np.nonzero(stack[:, :, c].any(axis=0))[0]}
 
-    # Transitions, replayed with the action rules.
     raw = []
     for index, (previous, current) in enumerate(zip(shown, shown[1:])):
         action_input = current.get("action_input") or {}
@@ -2292,8 +1751,6 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
             wrong_state = (predicted["state"], actual_state)
         raw.append((index, action, wrong, wrong_state, predicted["grid"], after))
 
-    # Systematic cells: the same few cells wrong in nearly every failing
-    # step (a decoration or HUD detail the rules get wrong by a constant).
     failing = [set((x, y) for x, y, _, _ in wrong) for _, _, wrong, _, _, _ in raw if wrong]
     systematic = set()
     if len(failing) >= 2:
@@ -2306,7 +1763,6 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
             systematic = set()
     ignored = systematic | strip
 
-    tracker = None
     for index, action, wrong, wrong_state, predicted_grid, actual_grid in raw:
         checked += 1
         counts[action][0] += 1
@@ -2321,13 +1777,6 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
             "wrong_cells": wrong[:20],
             "wrong_state": wrong_state,
         }
-        if relations and wrong and len(failures) < 10:
-            try:
-                if tracker is None:
-                    tracker = track_objects(shown)
-                failure["relations"] = scene_diff(predicted_grid, actual_grid, tracker)["text"]
-            except Exception as exc:
-                failure["relations"] = f"scene_diff failed: {type(exc).__name__}: {exc}"
         failures.append(failure)
     prior = (checked - passed + 1) / (checked + 2)
     offered = {a for frame in frames for a in (frame.get("available_actions") or []) if a in counts}
@@ -2342,6 +1791,7 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
             "systematic": sorted(systematic),
         },
         "predicate_failures": predicate_failures,
+        "predicate_reliability": reliability,
         "unknown": unknown,
         "uncertainty": {
             action: 1.0 if action in unknown else (failed + 2 * prior) / (tested + 2)
@@ -2355,27 +1805,21 @@ def verify_world_model(frames=None, latest_frame=None, relations=True):
 def simulate_plan(actions, latest_frame=None):
     """Play a plan in the world model and say whether it clears the level.
 
-    Use it before submitting: on a plan from ``plan`` to see how many steps
-    it needs and that it ends in a predicted WIN, and on a hand-written
-    sequence to check it is worth bursting. The simulation stops at the
-    first predicted WIN, GAME_OVER, no-op (the harness drops the rest of a
-    plan at an action that leaves the frame unchanged) or unknown rule.
+    Run it before submitting. The simulation stops at the first predicted
+    WIN, GAME_OVER, no-op (the harness drops a plan at an action that leaves
+    the frame unchanged) or unknown rule.
 
     Args:
-        actions (list[dict] | dict): The plan, ``[{"id": <0-7>, "data":
-            {...}}, ...]`` or the dict ``plan`` returns.
-        latest_frame (dict | None): Frame to start from; defaults to
+        actions (list[dict] | dict): ``[{"id": <0-7>, "data": {...}}, ...]``
+            or the dict ``plan`` returns.
+        latest_frame (dict | None): Frame to start from. Defaults to
             ``inputs["latest_frame"]``.
 
     Returns:
-        dict: ``win`` (bool, the model predicts the level cleared),
-            ``win_at`` (1-based number of actions to the win, or None),
-            ``steps`` (actions simulated), ``final_state`` (``"WIN"``,
-            ``"GAME_OVER"``, ``"NOT_FINISHED"`` or ``"UNKNOWN"``),
-            ``problem`` (None, or ``"no-op at action i"``, ``"unknown rule
-            for action a"``, ``"GAME_OVER at action i"``), ``trajectory``
-            (per action: ``action``, ``changed_cells``, ``change`` from
-            ``describe_change``, ``state``) and ``final_grid``.
+        dict: ``win``, ``win_at`` (1-based actions to the win, or None),
+            ``steps``, ``final_state``, ``problem`` (None or the reason it
+            stopped), ``trajectory`` (per action: ``action``,
+            ``changed_cells``, ``change``, ``state``) and ``final_grid``.
     """
     import numpy as np
     if isinstance(actions, dict):
@@ -2384,10 +1828,6 @@ def simulate_plan(actions, latest_frame=None):
         latest_frame = inputs["latest_frame"]
     grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
     trajectory, problem, state, win_at = [], None, "NOT_FINISHED", None
-    try:
-        tracker = track_objects()
-    except Exception:
-        tracker = None
     for index, planned in enumerate(actions, 1):
         action = int(planned.get("id", 0))
         data = planned.get("data") or {}
@@ -2400,11 +1840,6 @@ def simulate_plan(actions, latest_frame=None):
         changed = int((after != grid).sum()) if after.shape == grid.shape else -1
         state = out["state"]
         change = describe_change(grid, after)
-        if tracker is not None and changed:
-            try:
-                change = scene_diff(grid, after, tracker)["text"] + f" ({changed} cells)"
-            except Exception:
-                pass
         trajectory.append({"action": action if action != 6 else f"6@{data.get('x')},{data.get('y')}",
                            "changed_cells": changed, "change": change, "state": state})
         grid = after
@@ -2426,73 +1861,6 @@ def simulate_plan(actions, latest_frame=None):
         "trajectory": trajectory,
         "final_grid": grid,
     }
-
-
-@primitive(status="locked")
-def describe_scene(grid=None, tracker=None, relations=("contact", "inside", "overlap", "same_shape", "same_color"), background=None):
-    """The abstract state as a short text: objects and the relations that hold.
-
-    Print this, never the raw ``scene`` dict (its ``cells`` and masks are
-    thousands of numbers). One line per object, then the true relations of
-    the kinds asked for, using the names from ``name_objects``.
-
-    Args:
-        grid (array-like | dict | None): Grid or frame; defaults to
-            ``inputs["latest_frame"]``.
-        tracker (dict | None): As in ``scene``.
-        relations (tuple[str]): Relation names to list (see ``scene``);
-            ``()`` lists none, ``None`` lists every kind.
-        background (int | Iterable[int] | None): As in ``find_objects``.
-
-    Returns:
-        str: Lines ``<label>: colours [..] box (x0,y0)-(x1,y1) size N
-            <movable|static> <orientation>`` followed by ``relation(a, b)``
-            lines (symmetric relations once).
-    """
-    import numpy as np
-    if grid is None:
-        grid = inputs["latest_frame"]
-    sc = scene(grid, tracker, background=background)
-    ids, names, objs, A = sc["ids"], sc["names"], sc["objects"], sc["attributes"]
-    lines = []
-    for k, i in enumerate(ids):
-        o = objs[i]
-        x0, y0, x1, y1 = o["bbox"]
-        lines.append(f"{names[i]}: colours {o['colors']} box ({x0},{y0})-({x1},{y1}) size {o['size']} "
-                     f"{'movable' if A['movable'][k] else 'static'} {A['orientation'][k]}")
-    kinds = list(sc["relations"]) if relations is None else [r for r in relations if r in sc["relations"]]
-    symmetric = {"contact", "overlap", "same_shape", "same_color", "same_orientation", "aligned_row", "aligned_col", "rot180"}
-    for name in kinds:
-        m = sc["relations"][name]
-        pairs = np.argwhere(np.triu(m, 1) if name in symmetric else m)
-        for a, b in pairs[:40]:
-            lines.append(f"{name}({names[ids[a]]}, {names[ids[b]]})")
-        if len(pairs) > 40:
-            lines.append(f"... {len(pairs) - 40} more {name}")
-    return "\n".join(lines)
-
-
-@primitive(status="locked")
-def scene_signature(grid, tracker=None):
-    """Two hashable signatures of a grid's abstract state, for novelty tests.
-
-    Args:
-        grid (array-like): Grid to summarise.
-        tracker (dict | None): ``track_objects`` output (see ``scene``).
-
-    Returns:
-        tuple[bytes, bytes]: ``(relations, boxes)``: the object ids present
-            plus every relation matrix of ``scene`` packed to bits, and the
-            same ids plus every object's bounding box. Two grids with equal
-            ``relations`` show the same objects in the same relations; equal
-            ``boxes`` means the same objects in the same places.
-    """
-    import numpy as np
-    sc = scene(grid, tracker)
-    ids = np.array(sc["ids"], dtype=np.int64).tobytes()
-    rel = b"".join(np.packbits(sc["relations"][k]).tobytes() for k in sorted(sc["relations"]))
-    boxes = np.array([sc["objects"][i]["bbox"] for i in sc["ids"]], dtype=np.int64).tobytes()
-    return ids + rel, ids + boxes
 
 
 @primitive(status="locked")
@@ -2560,52 +1928,35 @@ def plan_probe(grid, available):
 def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, horizon=60, probes=5):
     """Find the shortest action sequence the world model predicts to win.
 
-    Deterministic graph search, no heuristics. The states reachable from
-    ``latest_frame`` are expanded breadth first: every offered action id,
-    plus RESET (id 0, back to ``inputs["level_start"]`` at cost 1), is
-    applied with ``world_model``, and identical predicted grids become one
-    node.
-    
-    ``"GAME_OVER"`` states are kept as dead ends and never expanded. The
-    explored graph is then solved with ``scipy.sparse.csgraph.dijkstra``:
-    an edge costs ``1`` plus the per-action error rate measured by
-    ``verify_world_model``, so among equally short plans the one that relies
-    on better-verified actions is preferred.
+    Breadth-first expansion from ``latest_frame`` over every offered action
+    plus RESET, applied with ``world_model``; identical predicted grids merge
+    into one node and ``"GAME_OVER"`` is a dead end. Dijkstra then solves it,
+    an edge costing ``1`` plus the action's error rate from
+    ``verify_world_model``, so the better-verified of two equal plans wins.
 
-    Target, in order: the cheapest predicted ``"WIN"`` state; otherwise a
-    chain of probes through states never observed in ``frames``, preferring
-    at each hop a state that creates a NEW RELATION between objects
-    (``scene``: a first contact, an alignment, a match of shapes) over one
-    that merely moves something to a new place over one that only differs
-    in pixels, so probes head for the states where objectives live; up to
-    ``probes`` hops, so one plan gathers several pieces of new evidence. The result only
-    depends on ``frames`` and the world model: same inputs, same plan.
-
-    Expansion stops at ``horizon`` depth, after ``max_expansions`` rollouts,
-    after ``time_budget`` seconds of wall clock, or once the depth holding the
-    first predicted win is fully expanded, whichever comes first.
+    The target is the cheapest predicted ``"WIN"``, but only while ``is_won``
+    has no false positive on the record: one that fired where the game did
+    not agree predicts fake wins, so its wins become ordinary states and the
+    plan probes instead, chaining up to ``probes`` hops through the nearest
+    never-observed states. Same inputs, same plan.
 
     Args:
-        frames (list[dict]): Complete observed frame history, oldest first;
-            defaults to ``inputs["frames"]``.
-        latest_frame (dict): Frame observation to plan from; defaults to
+        frames (list[dict]): Frames, oldest first. Defaults to
+            ``inputs["frames"]``.
+        latest_frame (dict): Frame to plan from. Defaults to
             ``inputs["latest_frame"]``.
-        time_budget (float, optional): Wall-clock seconds allowed for the
-            expansion. Defaults to 20.0.
-        max_expansions (int, optional): Maximum number of world-model
-            rollouts. Defaults to 4000.
-        horizon (int, optional): Maximum plan length. Defaults to 60.
-        probes (int, optional): When no win is predicted, how many
-            unobserved states the probe plan chains through. Defaults to 5;
-            a probe plan is also cut at 10 actions, so a wrong model costs
-            at most that many.
+        time_budget (float): Wall-clock seconds for the expansion. Defaults
+            to 20.0.
+        max_expansions (int): Maximum world-model rollouts. Defaults to 4000.
+        horizon (int): Maximum plan length. Defaults to 60.
+        probes (int): Unobserved states a probe plan chains through, itself
+            cut at 10 actions. Defaults to 5.
 
     Returns:
-        dict: An action plan ``{"actions": [...]}``. Each action has the
-            shape of a frame's ``action_input``: ``id`` (1-7) and ``data``
-            (``x``/``y`` for ACTION6, else empty). Contains one unverified
-            action when nothing reachable improves on the start, and no
-            actions when none is offered.
+        dict: ``{"actions": [...]}``, each action shaped like a frame's
+            ``action_input``: ``id`` (1-7) and ``data`` (``x``/``y`` for
+            ACTION6, else empty). One unverified action when nothing
+            reachable improves on the start; none when none is offered.
     """
     import time
     from collections import deque
@@ -2619,14 +1970,11 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         latest_frame = inputs["latest_frame"]
     deadline = time.monotonic() + float(time_budget)
     grid = np.asarray(latest_frame["frame"][-1], dtype=np.int64)
-    # RESET (0) is always available: it restarts the level on inputs["level_start"].
     available = [0] + [a for a in (latest_frame.get("available_actions") or range(1, 8)) if 1 <= a <= 7]
     simple = [(a, None, None) for a in available if a != 6]
-    report = verify_world_model(frames, relations=False)
+    report = verify_world_model(frames)
     uncertainty = report["uncertainty"]
-    # A timer or budget strip ticks on every step: two grids that differ only
-    # there are the same state, else every probe looks like new evidence and
-    # the search wanders along the strip (vc33 lost 40 clicks to it).
+    won_reliable = report.get("predicate_reliability", {}).get("is_won", {}).get("false_positives", 0) == 0
     strip = set(map(tuple, report.get("ignored_cells", {}).get("strip", [])))
     keep = np.ones(grid.shape, dtype=bool)
     for sx, sy in strip:
@@ -2641,12 +1989,11 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         for f in frames if f.get("frame")
     }
 
-    # -- expand: breadth-first over state keys ---------------------------------
     grids = [grid]
     states = ["NOT_FINISHED"]
     depth = [0]
     keys = {key_of(grid): 0}
-    edges = {}          # (u, v) -> (cost, action, x, y); cheapest edge per pair
+    edges = {}
     win_nodes = []
     win_depth = None
     expansions = 0
@@ -2682,14 +2029,14 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
                 grids.append(after)
                 states.append(state)
                 depth.append(d + 1)
-                if state == "WIN":
+                if state == "WIN" and won_reliable:
                     win_nodes.append(v)
                     if win_depth is None:
                         win_depth = d + 1
                 elif state != "GAME_OVER":
                     frontier.append(v)
             if v == u:
-                continue  # no-op action: nothing to travel along
+                continue
             cost = 1.0 + float(uncertainty.get(action, 0.0 if action == 0 else 0.5))
             if (u, v) not in edges or cost < edges[(u, v)][0]:
                 edges[(u, v)] = (cost, action, x, y)
@@ -2697,7 +2044,6 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     if not edges:
         return plan_probe(grid, available)
 
-    # -- solve: cheapest path from the start to the chosen target --------------
     n = len(grids)
     rows, cols, costs = zip(*[(u, v, c) for (u, v), (c, _, _, _) in edges.items()])
     graph = csr_matrix((costs, (rows, cols)), shape=(n, n))
@@ -2720,7 +2066,6 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         target = min(win_nodes, key=lambda v: (dist[v], v))
         return {"actions": path_to(0, target, dist, pred)}
 
-    # No predicted win: chain probes through unobserved states, relations first.
     novel = {
         v for v in reachable
         if states[v] != "GAME_OVER" and key_of(grids[v]) not in seen
@@ -2728,36 +2073,8 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     if not novel:
         return plan_probe(grid, available)
 
-    # Relation-space signatures of the recorded history and of candidates
-    # (evaluated lazily, nearest first, at most `budget` scenes per hop).
-    tracker, seen_rel, seen_box, sig_cache = None, set(), set(), {}
-    try:
-        tracker = track_objects(frames)
-        for f in frames:
-            if f.get("frame"):
-                r, b = scene_signature(f["frame"][-1], tracker)
-                seen_rel.add(r)
-                seen_box.add(b)
-    except Exception:
-        tracker = None
-
-    def signature(v):
-        if v not in sig_cache:
-            sig_cache[v] = scene_signature(grids[v], tracker)
-        return sig_cache[v]
-
-    def pick(candidates, budget=40):
-        ordered = sorted(candidates, key=lambda v: (dist[v], v))
-        if tracker is None:
-            return ordered[0]
-        best_box = None
-        for v in ordered[:budget]:
-            r, b = signature(v)
-            if r not in seen_rel:
-                return v
-            if best_box is None and b not in seen_box:
-                best_box = v
-        return best_box if best_box is not None else ordered[0]
+    def pick(candidates):
+        return min(candidates, key=lambda v: (dist[v], v))
 
     path, source = [], 0
     probe_horizon = min(int(horizon), 10)
@@ -2768,10 +2085,6 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         target = pick(candidates)
         path.extend(path_to(source, target, dist, pred))
         novel.discard(target)
-        if tracker is not None:
-            r, b = signature(target)
-            seen_rel.add(r)
-            seen_box.add(b)
         source = target
         if len(path) >= probe_horizon or not novel:
             break
@@ -2782,7 +2095,7 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
 ## Compositional Language Model
 ################################################################################
 
-def build_native_tools(primitive_library, sandbox=None, memory_path=None):
+def build_native_tools(primitive_library, sandbox=None):
     """Builds CLM native tools for library lookup and memory access.
 
     ``search_primitives`` and ``read_primitives`` let the LM inspect the
@@ -2796,10 +2109,6 @@ def build_native_tools(primitive_library, sandbox=None, memory_path=None):
             native tools.
         sandbox (object | None): Sandbox exposing file operations for memory
             tools. When omitted, memory tools are not added.
-        memory_path (Path | None): Host-side path to ``MEMORY.md``. When
-            provided, memory writes are mirrored there for inspection and
-            reuse by future agent processes.
-
     Returns:
         list[synalinks.Tool]: Native tools for the CLM.
     """
@@ -2853,8 +2162,6 @@ def build_native_tools(primitive_library, sandbox=None, memory_path=None):
             dict[str, str]: Dictionary containing ``/MEMORY.md`` text under
             ``"content"``.
         """
-        if memory_path is not None and Path(memory_path).exists():
-            return {"content": Path(memory_path).read_text(encoding="utf-8")}
         result = await sandbox.read_file(f"/{MEMORY_FILE}")
         content = result.get("content", "") if isinstance(result, dict) else str(result)
         return {"content": content}
@@ -2875,9 +2182,7 @@ def build_native_tools(primitive_library, sandbox=None, memory_path=None):
             ``"error"`` string when ``old`` is absent or ambiguous.
         """
         current = ""
-        if memory_path is not None and Path(memory_path).exists():
-            current = Path(memory_path).read_text(encoding="utf-8")
-        elif sandbox is not None:
+        if sandbox is not None:
             result = await sandbox.read_file(f"/{MEMORY_FILE}")
             current = result.get("content", "") if isinstance(result, dict) else str(result)
         if old is None:
@@ -2891,9 +2196,6 @@ def build_native_tools(primitive_library, sandbox=None, memory_path=None):
             updated = current.replace(old, content, 1)
             mode = "edit"
         await sandbox.write_file(f"/{MEMORY_FILE}", updated)
-        if memory_path is not None:
-            Path(memory_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(memory_path).write_text(updated, encoding="utf-8")
         LOG.info("memory %s: %d chars (was %d)", mode, len(updated), len(current))
         return {"written": len(updated), "mode": mode}
 
@@ -2915,14 +2217,12 @@ class CompositionalLanguageModel(synalinks.RLM):
 
     All inherited RLM constructor arguments keep their Synalinks meanings and
     defaults. This subclass prepends library inspection tools to
-    ``native_tools`` and adds ``primitive_library`` and ``memory_path``.
+    ``native_tools`` and adds ``primitive_library``.
 
     Args:
         primitive_library (DependencyGraph | None): Library grown and verified
             by executed snippets. Defaults to a new ``DependencyGraph`` using
             ``DEFAULT_GRAPH_URI``.
-        memory_path (Path | str | None): Host-side ``MEMORY.md`` path mirrored
-            by memory tools for inspection and future runs.
     """
 
     def __init__(
@@ -2965,7 +2265,6 @@ class CompositionalLanguageModel(synalinks.RLM):
         description=None,
         # What this subclass adds.
         primitive_library=None,
-        memory_path=None,
     ):
         """Initialize the compositional language model.
 
@@ -3008,19 +2307,13 @@ class CompositionalLanguageModel(synalinks.RLM):
             description (str | None): Module description.
             primitive_library (DependencyGraph | None): Primitive library to
                 grow and verify.
-            memory_path (Path | str | None): Host-side memory file path.
         """
         self.primitive_library = primitive_library or DependencyGraph()
-        self.memory_path = Path(memory_path) if memory_path is not None else None
         # `search_primitives` and `read_primitives` are what the LM consults
         # to decide what to write next, so they are native tool calls rather
         # than functions inside the sandbox. Ahead of the caller's own.
         native_tools = [
-            *build_native_tools(
-                self.primitive_library,
-                sandbox,
-                memory_path=self.memory_path,
-            ),
+            *build_native_tools(self.primitive_library, sandbox),
             *(native_tools or []),
         ]
         super().__init__(
@@ -3172,13 +2465,7 @@ class MyAgent(Agent):
     """ARC-AGI-3 agent that asks the CLM for plans and plays them."""
 
     # Upper bound on actions per game; the framework also enforces global limits.
-    # Explore-then-replay: play 1 is an LLM-free curiosity exploration (all
-    # frames kept), then a full reset opens play 2, the scored one, where the
-    # usual investigate/plan loop runs with REPLAY_ACTIONS actions.
-    EXPLORE_ACTIONS = int(os.getenv("EXPLORE_ACTIONS", "200"))
-    EXPLORE_SECONDS = float(os.getenv("EXPLORE_SECONDS", "600"))
-    REPLAY_ACTIONS = 80
-    MAX_ACTIONS = EXPLORE_ACTIONS + 20 + REPLAY_ACTIONS
+    MAX_ACTIONS = int(os.getenv("MAX_ACTIONS", "200"))
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -3195,14 +2482,6 @@ class MyAgent(Agent):
         tag = re.sub(r"\W+", "_", str(self.game_id)).strip("_").lower()
         self.language_model = synalinks.LanguageModel(model=model, api_base=api_base, name=f"lm_{tag}")
         self.plan: List[dict] = []
-        self.phase = "explore" if self.EXPLORE_ACTIONS > 0 else "replay"
-        self.explore_t0: float | None = None
-        self.explore_actions = 0
-        self.replay_start_step: int | None = None
-        self.seen_rel: set = set()
-        self.seen_box: set = set()
-        self.explore_stats: dict = {}
-        self.explore_last_key = None
         self.last_frame = None
         self.levels = 0
         self.actions_at: dict[int, tuple[int, dict]] = {}
@@ -3234,8 +2513,7 @@ class MyAgent(Agent):
             inputs = synalinks.Input(data_model=GameFrames)
             outputs = await CompositionalLanguageModel(
                 primitive_library=self.primitive_library,
-                memory_path=None,
-                data_model=ActionPlan,
+                        data_model=ActionPlan,
                 language_model=self.language_model,
                 instructions=instructions,
                 final_instructions=FINAL_INSTRUCTIONS,
@@ -3323,99 +2601,6 @@ class MyAgent(Agent):
             moves.append({"id": action_id, "data": dict(planned.get("data") or {})})
         return moves
 
-    def signature(self, grid) -> tuple:
-        """Id-free abstract signature of a grid: the set of core relations
-        between (colours, shape) descriptors, and the set of object placements."""
-        g = np.asarray(grid)
-        tracker = {"tracks": [], "per_step": [], "params": {"background": None, "connectivity": 8, "roi": None}}
-        sc = scene(g, tracker)
-        desc = {i: (tuple(o["colors"]), o["shape_key"]) for i, o in sc["objects"].items()}
-        rel = set()
-        for name in ("contact", "inside", "overlap", "same_shape", "aligned_row", "aligned_col"):
-            m = sc["relations"].get(name)
-            if m is None:
-                continue
-            for a, b in zip(*np.nonzero(m)):
-                rel.add((name, desc[sc["ids"][a]], desc[sc["ids"][b]]))
-        boxes = frozenset((desc[i], tuple(o["bbox"])) for i, o in sc["objects"].items())
-        return frozenset(rel), boxes
-
-    def since_start(self, frames: list[FrameData]) -> int:
-        """Actions played since the last RESET (0 = fresh level start)."""
-        n = 0
-        for i in range(len(frames) - 1, -1, -1):
-            if self.actions_at.get(i, (0, {}))[0] == 0:
-                break
-            n += 1
-        return n
-
-    def explore_step(self, frames: list[FrameData], latest_frame: FrameData) -> GameAction:
-        """Play 1: curiosity-driven exploration without the LLM. Actions are
-        chosen by a bandit over action kinds (a move id, or a click on an
-        object of a given colour/shape) rewarded by the novelty of the
-        resulting abstract state; on budget, a full reset opens play 2."""
-        step = len(frames)
-        if self.explore_t0 is None:
-            self.explore_t0 = time.monotonic()
-            LOG.info("explore start step=%d budget=%d actions / %.0fs", step, self.EXPLORE_ACTIONS, self.EXPLORE_SECONDS)
-        grid = np.asarray(latest_frame.frame[-1])
-        try:
-            rel, box = self.signature(grid)
-        except Exception as exc:
-            LOG.info("explore signature failed: %s: %s", type(exc).__name__, exc)
-            rel, box = (frozenset({("grid", grid.tobytes())}), frozenset())
-        novelty = 1.0 if rel not in self.seen_rel else (0.5 if box not in self.seen_box else 0.0)
-        self.seen_rel.add(rel)
-        self.seen_box.add(box)
-        if self.explore_last_key is not None:
-            st = self.explore_stats.setdefault(self.explore_last_key, [0, 0.0])
-            st[0] += 1
-            st[1] += novelty
-        elapsed = time.monotonic() - self.explore_t0
-        if self.explore_actions >= self.EXPLORE_ACTIONS or elapsed >= self.EXPLORE_SECONDS:
-            since = self.since_start(frames)
-            action = GameAction.RESET
-            if since > 0:
-                LOG.info("explore done step=%d actions=%d %.0fs relations=%d placements=%d -> RESET (level) then RESET (full)",
-                         step, self.explore_actions, elapsed, len(self.seen_rel), len(self.seen_box))
-                action.reasoning = "explore done: level reset before the full reset"
-            else:
-                LOG.info("FULL RESET step=%d -> play 2 (replay) starts; %d frames of history kept", step, len(frames) + 1)
-                action.reasoning = "full reset: replay play"
-                self.phase = "replay"
-                self.replay_start_step = step + 1
-                self.plan.clear()
-            self.explore_last_key = None
-            self.actions_at[len(frames)] = (0, {})
-            return action
-        available = [a for a in ACTIONS if not latest_frame.available_actions or a in latest_frame.available_actions] or list(ACTIONS)
-        candidates = []
-        for a in available:
-            if a == 6:
-                targets = [(x, y) for _, x, y in plan_click_targets(grid)]
-                random.shuffle(targets)
-                for x, y in targets[:12] + [(random.randrange(64), random.randrange(64)) for _ in range(3)]:
-                    candidates.append((6, {"x": int(x), "y": int(y)}, ("click", int(grid[y, x]))))
-            else:
-                candidates.append((a, {}, ("move", a)))
-        total = sum(n for n, _ in self.explore_stats.values()) + 1
-        def ucb(key):
-            n, sc = self.explore_stats.get(key, [0, 0.0])
-            return (sc / n if n else 1.0) + 0.7 * float(np.sqrt(np.log(total + 1) / (n + 1))) + random.random() * 1e-3
-        a, data, key = max(candidates, key=lambda c: ucb(c[2]))
-        action = GameAction.from_id(a)
-        if action.is_complex():
-            action.set_data(data)
-        action.reasoning = f"explore: {key}"
-        self.explore_last_key = key
-        self.explore_actions += 1
-        self.actions_at[len(frames)] = (int(action.value), dict(data))
-        if self.explore_actions % 10 == 1 or self.explore_actions == self.EXPLORE_ACTIONS:
-            LOG.info("explore step=%d action #%d %s%s novelty_of_last=%.1f relations=%d placements=%d levels=%d",
-                     step, self.explore_actions, action.name, f"@{data.get('x')},{data.get('y')}" if data else "",
-                     novelty, len(self.seen_rel), len(self.seen_box), latest_frame.levels_completed)
-        return action
-
     def choose_action(
         self, frames: list[FrameData], latest_frame: FrameData
     ) -> GameAction:
@@ -3430,11 +2615,6 @@ class MyAgent(Agent):
             action.reasoning = "reset: starting the level"
             self.actions_at[len(frames)] = (int(action.value), {})
             return action
-
-        if self.phase == "explore" and latest_frame.frame:
-            self.levels = latest_frame.levels_completed
-            self.last_frame = latest_frame.frame
-            return self.explore_step(frames, latest_frame)
 
         # Discard stale plans when a level advances or the last action did not
         # change the frame.
