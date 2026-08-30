@@ -185,10 +185,10 @@ description of each of them -->
      and predicates are written and pass verify_world_model -->
 
 ## Win conditions
-<!-- one line per candidate is_won, with the counters from
-     verify_world_model's predicate_reliability that last judged it:
-     `<expression> — alive (checked=N, FP=0, FN=0)` /
-     `ruled out: <expression> — FP=3, fired at steps 41,58,77`
+<!-- one line per candidate is_won with the uncertainty that last judged it:
+     `<expression> - uncertainty 0.50 (untested: no win on the record yet)` /
+     `ruled out: <expression> - uncertainty 0.80, fired at steps 41,58,77`
+     Lower is better, 0.5 means the record cannot tell yet.
      Delete a candidate the record has falsified; never keep it "just in case". -->
 
 ## Working memory
@@ -236,7 +236,7 @@ self, not a journal, and it has three sections:
   marked `verified` (verified against the frames using `verify_world_model`) 
   or `assumed`;
 - **Win conditions**: One line per candidate `is_won`, with the
-  `predicate_reliability` counters that last judged it, and a `ruled out:`
+  `uncertainty["is_won"]` that last judged it, and a `ruled out:`
   line for each one the record has falsified. This is the list the next
   turn and the next run start from instead of guessing again.
 - **Working memory**: Your current attempt — the level, the avatar's position, 
@@ -266,9 +266,9 @@ further analysis or snippet when:
   the same analysis.
 - a `world_model_*` rule or predicate starts (or stops) passing
   `verify_world_model`.
-- `predicate_reliability["is_won"]` moved: a candidate gained a false
-  positive (write the `ruled out:` line now) or survived more frames
-  (update its counters).
+- `uncertainty["is_won"]` moved: a candidate became more or less credible,
+  so update its line -- and if it fired where nothing cleared, write its
+  `ruled out:` line now.
 A memory that still lists a falsified objective as the plan is worse than an
 empty one: your next self will follow it.
 
@@ -303,27 +303,38 @@ your next run.
 ## Discovering the objective
 
 `is_won(grid)` is what `plan` searches for, and the rule the record judges
-hardest. `verify_world_model` runs it against every recorded grid and
-answers in `predicate_reliability["is_won"]`:
+hardest. `verify_world_model` scores it exactly like it scores an action, in
+`uncertainty["is_won"]`, and `plan` spends that number: the more uncertain the
+objective, the shorter the route it will walk to reach one. So a speculative
+`is_won` gets tested by a short walk rather than committed to for fifteen
+actions.
 
-- `false_positives` > 0: it fired where the game did not clear a level. The
-  condition is TOO LOOSE, its predicted wins are fake, and `plan` will not
-  aim at them until you narrow it. Read `predicate_failures` for the steps
-  it fired on and add what those grids lack.
-- `false_negatives` > 0: a level cleared and it did not notice. TOO STRICT:
-  drop the clause the win frame violates.
-- both zero with `checked` > 0: nothing on the record contradicts it. That
-  is not proof — with one recorded win it is still one coincidence away —
-  but it is enough to plan on.
+One number, low is good:
+
+- around 0.5: UNTESTED. Either it never fired on a recorded grid, or no level
+  was ever cleared on the record, so there is no positive to judge it against.
+  This is where every guess starts, and a pile of frames it did not fire on is
+  not evidence for it: `lambda g: False` scores the same. The only thing that
+  moves it is causing a win.
+- above 0.5: it fires where the game does not clear a level. TOO LOOSE. Read
+  `predicate_failures` for the steps it fired on and add what those grids lack.
+  If instead `predicate_reliability["is_won"]["false_negatives"]` is what
+  moved, a level cleared and it did not notice: TOO STRICT, drop the clause the
+  win frame violates.
+- below 0.3: it agreed with real wins, more than once. Not proof, but `plan`
+  will now walk a long way for it.
+
+`uncertainty["is_game_over"]` is the same number for the losing condition, and
+`plan` counts it against any plan whose search had to write off a predicted
+death.
 
 The loop, every turn: read **Win conditions** from `MEMORY.md`, set `is_won`
 to the best surviving candidate, run `verify_world_model`, then
-`update_memory` with what the two counters just told you — narrowed,
-widened, or ruled out. Do that write immediately, not at the end of the
-turn. A candidate that survives a turn with more frames behind it is
-stronger than one that survived a turn with fewer; a candidate that has
-just gained a false positive is dead, so delete it rather than tuning it
-twice.
+`update_memory` with what its uncertainty just told you: narrowed, widened, or
+ruled out. Do that write immediately, not at the end of the turn. A candidate
+that survives a turn with more frames behind it is stronger than one that
+survived a turn with fewer; a candidate that has just fired on a frame the game
+did not clear is dead, so delete it rather than tuning it twice.
 
 When you reach what looks like the goal and nothing happens, the win
 depends on something `is_won` ignores: `diff_grid` the frames around the
@@ -1655,14 +1666,16 @@ def verify_world_model(frames=None, latest_frame=None):
             optional state pair); ``predicate_failures`` (per disagreeing
             frame: ``step``, ``predicate``, ``predicted``, ``actual``);
             ``predicate_reliability`` per predicate with ``checked``,
-            ``false_positives`` (fired where the game did not agree) and
-            ``false_negatives`` (missed a real one) — a non-zero
-            ``false_positives`` on ``is_won`` means it is too loose, and
-            ``plan`` will not aim at the wins it predicts; ``unknown``
+            ``fired``, ``positives`` (frames the game itself called a win or a
+            loss), ``false_positives`` (fired where the game did not agree)
+            and ``false_negatives`` (missed a real one); ``unknown``
             (unimplemented rules to their messages); ``ignored_cells`` with
             ``strip`` (a border timer band) and ``systematic`` (cells wrong
             by a constant), neither counted as failures; ``uncertainty``,
-            per-action error rates ``plan`` discounts rollouts by.
+            per-action error rates ``plan`` discounts rollouts by, plus
+            ``is_won`` and ``is_game_over`` scored the same way over the class
+            they claim, so a predicate no frame could test sits at 0.5 rather
+            than looking proven by a pile of negatives.
     """
     import numpy as np
     if frames is None:
@@ -1683,7 +1696,8 @@ def verify_world_model(frames=None, latest_frame=None):
         return "WIN" if won else "GAME_OVER" if over else "NOT_FINISHED"
 
     predicate_failures = []
-    reliability = {name: {"checked": 0, "false_positives": 0, "false_negatives": 0}
+    reliability = {name: {"checked": 0, "fired": 0, "positives": 0,
+                          "false_positives": 0, "false_negatives": 0}
                    for name in ("is_won", "is_game_over")}
     for index, current in enumerate(shown):
         previous = shown[index - 1] if index else None
@@ -1703,6 +1717,8 @@ def verify_world_model(frames=None, latest_frame=None):
                 continue
             truth_here = actual == positive
             reliability[name]["checked"] += 1
+            reliability[name]["fired"] += int(predicted)
+            reliability[name]["positives"] += int(truth_here)
             if predicted != truth_here:
                 reliability[name]["false_positives" if predicted else "false_negatives"] += 1
                 predicate_failures.append({
@@ -1794,9 +1810,23 @@ def verify_world_model(frames=None, latest_frame=None):
         "predicate_reliability": reliability,
         "unknown": unknown,
         "uncertainty": {
-            action: 1.0 if action in unknown else (failed + 2 * prior) / (tested + 2)
-            for action, (tested, failed) in counts.items()
-            if action in offered
+            **{
+                action: 1.0 if action in unknown else (failed + 2 * prior) / (tested + 2)
+                for action, (tested, failed) in counts.items()
+                if action in offered
+            },
+            # A predicate is judged on the class it claims -- the frames it
+            # fired on, plus the ones the game called and it missed -- never on
+            # every frame: a record with no win in it is almost all negatives,
+            # and over those a rule that never fires scores like the truth.
+            # Laplace with a 0.5 prior, so an untested predicate lands on the
+            # coin flip instead of on a pile of vacuous passes.
+            **{
+                name: 1.0 if name in unknown else
+                (r["false_positives"] + r["false_negatives"] + 1)
+                / (r["fired"] + r["false_negatives"] + 2)
+                for name, r in reliability.items()
+            },
         },
     }
 
@@ -1934,11 +1964,12 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     an edge costing ``1`` plus the action's error rate from
     ``verify_world_model``, so the better-verified of two equal plans wins.
 
-    The target is the cheapest predicted ``"WIN"``, but only while ``is_won``
-    has no false positive on the record: one that fired where the game did
-    not agree predicts fake wins, so its wins become ordinary states and the
-    plan probes instead, chaining up to ``probes`` hops through the nearest
-    never-observed states. Same inputs, same plan.
+    The target is the cheapest predicted ``"WIN"``, on a leash set by
+    ``uncertainty["is_won"]``: the horizon discounted by how much the record
+    backs the objective, so a confirmed one is worth tens of actions, an
+    untested one about eight, and one that fires where nothing cleared about
+    one. Past the leash the plan probes instead, chaining up to ``probes`` hops
+    through the nearest never-observed states. Same inputs, same plan.
 
     Args:
         frames (list[dict]): Frames, oldest first. Defaults to
@@ -1953,10 +1984,14 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
             cut at 10 actions. Defaults to 5.
 
     Returns:
-        dict: ``{"actions": [...]}``, each action shaped like a frame's
-            ``action_input``: ``id`` (1-7) and ``data`` (``x``/``y`` for
-            ACTION6, else empty). One unverified action when nothing
-            reachable improves on the start; none when none is offered.
+        dict: ``{"actions": [...], "uncertainty": <0-1>}``. Each action is
+            shaped like a frame's ``action_input``: ``id`` (1-7) and ``data``
+            (``x``/``y`` for ACTION6, else empty). ``uncertainty`` is the
+            plan's own error rate: one minus the chance every step and every
+            rule it leans on is right, so a plan walking to a predicted win
+            carries ``is_won``'s uncertainty too. One unverified action when
+            nothing reachable improves on the start; none when none is
+            offered.
     """
     import time
     from collections import deque
@@ -1974,7 +2009,18 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
     simple = [(a, None, None) for a in available if a != 6]
     report = verify_world_model(frames)
     uncertainty = report["uncertainty"]
-    won_reliable = report.get("predicate_reliability", {}).get("is_won", {}).get("false_positives", 0) == 0
+    # How far plan will walk for a win it is not sure is a win: the horizon,
+    # discounted hard by the objective's uncertainty. An is_won confirmed on
+    # real wins (0.25) is worth about 26 actions of the default horizon, an
+    # untested one (0.5: it never fired, or no level was ever cleared on the
+    # record) about 8, one that keeps firing where nothing cleared (0.93) about
+    # 1. The leash is never zero: a predicted win one action away is the
+    # cheapest test of the objective there is, and causing a win is the only
+    # thing that ever moves its uncertainty.
+    won_uncertainty = float(report.get("uncertainty", {}).get("is_won", 0.5))
+    over_uncertainty = float(report.get("uncertainty", {}).get("is_game_over", 0.5))
+    win_leash = 1.0 + (float(horizon) - 1.0) * (1.0 - won_uncertainty) ** 3
+    deaths_pruned = 0
     strip = set(map(tuple, report.get("ignored_cells", {}).get("strip", [])))
     keep = np.ones(grid.shape, dtype=bool)
     for sx, sy in strip:
@@ -2029,20 +2075,38 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
                 grids.append(after)
                 states.append(state)
                 depth.append(d + 1)
-                if state == "WIN" and won_reliable:
+                if state == "WIN":
                     win_nodes.append(v)
                     if win_depth is None:
                         win_depth = d + 1
                 elif state != "GAME_OVER":
                     frontier.append(v)
+                else:
+                    deaths_pruned += 1
             if v == u:
                 continue
             cost = 1.0 + float(uncertainty.get(action, 0.0 if action == 0 else 0.5))
             if (u, v) not in edges or cost < edges[(u, v)][0]:
                 edges[(u, v)] = (cost, action, x, y)
 
+    def with_uncertainty(steps, aims_at_win=False):
+        """The plan's own error rate: one minus the chance every step and
+        every rule it leans on is right. The action rates are the same ones
+        the edges were costed with; `is_game_over` only counts when a
+        predicted death actually pruned a branch, and `is_won` only when the
+        plan is walking to a predicted win."""
+        risk = 1.0
+        for step in steps:
+            action = step["id"]
+            risk *= 1.0 - float(uncertainty.get(action, 0.0 if action == 0 else 0.5))
+        if steps and deaths_pruned:
+            risk *= 1.0 - over_uncertainty
+        if aims_at_win:
+            risk *= 1.0 - won_uncertainty
+        return {"actions": steps, "uncertainty": round(1.0 - risk, 3)}
+
     if not edges:
-        return plan_probe(grid, available)
+        return with_uncertainty(plan_probe(grid, available)["actions"])
 
     n = len(grids)
     rows, cols, costs = zip(*[(u, v, c) for (u, v), (c, _, _, _) in edges.items()])
@@ -2064,14 +2128,15 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
 
     if win_nodes:
         target = min(win_nodes, key=lambda v: (dist[v], v))
-        return {"actions": path_to(0, target, dist, pred)}
+        if dist[target] <= win_leash:
+            return with_uncertainty(path_to(0, target, dist, pred), aims_at_win=True)
 
     novel = {
         v for v in reachable
         if states[v] != "GAME_OVER" and key_of(grids[v]) not in seen
     }
     if not novel:
-        return plan_probe(grid, available)
+        return with_uncertainty(plan_probe(grid, available)["actions"])
 
     def pick(candidates):
         return min(candidates, key=lambda v: (dist[v], v))
@@ -2089,7 +2154,7 @@ def plan(frames=None, latest_frame=None, time_budget=20.0, max_expansions=4000, 
         if len(path) >= probe_horizon or not novel:
             break
         dist, pred = dijkstra(graph, directed=True, indices=source, return_predecessors=True)
-    return {"actions": path[:probe_horizon]}
+    return with_uncertainty(path[:probe_horizon])
 
 ################################################################################
 ## Compositional Language Model
