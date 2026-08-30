@@ -2649,7 +2649,23 @@ class MyAgent(Agent):
         snap = tracemalloc.take_snapshot()
         rss = int(open("/proc/self/status").read().split("VmRSS:")[1].split()[0]) // 1024
         total = sum(st.size for st in snap.statistics("filename")) // (1024 * 1024)
-        LOG.info("memtrace step=%d rss=%dMB traced=%dMB", step, rss, total)
+        # glibc's own accounting: what is allocated and in use (native, beyond
+        # tracemalloc's reach) versus free but not yet returned.
+        arena = inuse = free = mmapped = -1
+        if _LIBC is not None:
+            try:
+                class _MallInfo2(_ctypes.Structure):
+                    _fields_ = [(n, _ctypes.c_size_t) for n in (
+                        "arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks",
+                        "fsmblks", "uordblks", "fordblks", "keepcost")]
+                _LIBC.mallinfo2.restype = _MallInfo2
+                mi = _LIBC.mallinfo2()
+                arena, inuse, free, mmapped = (
+                    mi.arena >> 20, mi.uordblks >> 20, mi.fordblks >> 20, mi.hblkhd >> 20)
+            except Exception:
+                pass
+        LOG.info("memtrace step=%d rss=%dMB traced=%dMB glibc arena=%dMB inuse=%dMB free=%dMB mmapped=%dMB",
+                 step, rss, total, arena, inuse, free, mmapped)
         key = "lineno"
         stats = snap.compare_to(self._memtrace_prev, key) if self._memtrace_prev else snap.statistics(key)
         for st in stats[:8]:
