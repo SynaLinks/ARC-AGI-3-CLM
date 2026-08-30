@@ -2619,7 +2619,7 @@ class MyAgent(Agent):
                 timeout=TIMEOUT,
                 recursive=False,
                 return_inputs_with_trajectory=False,
-                reasoning_effort="low",
+                reasoning_effort="medium",
                 name=f"clm_{tag}",
             )(inputs)
             return synalinks.Program(
