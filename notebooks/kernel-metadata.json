@@ -1,5 +1,5 @@
 {
-  "id": "REPLACE_WITH_YOUR_USERNAME/arc-prize-2026-arc-agi-3-starter",
+  "id": "yoansallami/arc-prize-2026-arc-agi-3-starter",
   "title": "ARC Prize 2026 \u2014 ARC-AGI-3 Starter",
   "code_file": "submission.ipynb",
   "language": "python",
@@ -9,10 +9,15 @@
   "enable_tpu": false,
   "enable_internet": false,
   "keywords": [],
-  "dataset_sources": [],
+  "dataset_sources": [
+    "yoansallami/synalinks-wheels",
+    "yoansallami/vllm-wheels"
+  ],
   "kernel_sources": [],
   "competition_sources": [
     "arc-prize-2026-arc-agi-3"
   ],
-  "model_sources": []
+  "model_sources": [
+    "mikedan7/qwen3-8-27b-fp8-official/pytorch/hf-fp8/1"
+  ]
 }

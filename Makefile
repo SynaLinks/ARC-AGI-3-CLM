@@ -17,10 +17,13 @@ KAGGLE          := KAGGLE_API_TOKEN=$$(cat .kaggle/access_token) $(VENV)/bin/kag
 FRAMEWORK_REPO  := https://github.com/arcprize/ARC-AGI-3-Agents.git
 FRAMEWORK_DIR   := vendor/ARC-AGI-3-Agents
 COMP_SLUG       := arc-prize-2026-arc-agi-3
+WHEELS_DIR      := wheels
+WHEELS_DATASET  := synalinks-wheels
+KAGGLE_USER     := yoansallami
 GAME            ?=
 STEPS           ?= 200
 
-.PHONY: help setup play-local pull-sample notebook submit status verify-local clean _check-kaggle
+.PHONY: help setup play-local play-parallel pull-sample notebook submit status verify-local clean _check-kaggle wheels push-wheels wheels-vllm push-wheels-vllm
 
 _check-kaggle:
 	@if [ ! -s .kaggle/access_token ]; then \
@@ -53,6 +56,14 @@ setup: ## One-time install: venv, arc-agi, kaggle CLI, clone framework
 play-local: ## Run agent/my_agent.py against ALL games (or GAME=ls20 for a single one)
 	$(VENV_PY) scripts/play_local.py $(if $(GAME),--game $(GAME)) --max-steps $(STEPS)
 
+GAMES           ?= ls20 tr87 vc33 ft09
+play-parallel: ## One process per game in GAMES, in parallel, logs in run_<game>.log
+	@for g in $(GAMES); do \
+	  echo "starting $$g -> run_$$g.log"; \
+	  $(VENV_PY) scripts/play_local.py --game $$g --max-steps $(STEPS) > run_$$g.log 2>&1 & \
+	done; wait; echo "all games finished"; \
+	$(VENV_PY) analyze.py $(foreach g,$(GAMES),run_$(g).log) -t 0
+
 verify-local: ## Quick smoke test: 50 steps on ls20 + vc33 only
 	$(VENV_PY) scripts/play_local.py --game ls20,vc33 --max-steps 50
 
@@ -64,6 +75,46 @@ pull-sample: _check-kaggle ## Download the official Stochastic Goose sample note
 	$(KAGGLE) kernels pull inversion/arc3-sample-submission-stochastic-goose \
 	    -p reference/stochastic-goose -m
 	@echo "Open reference/stochastic-goose/*.ipynb for the canonical pattern."
+
+wheels: ## Download synalinks + full dependency closure as wheels (for offline Kaggle)
+	rm -rf $(WHEELS_DIR) && mkdir -p $(WHEELS_DIR)
+	$(VENV_PIP) wheel synalinks -w $(WHEELS_DIR)
+	@echo '{"title": "$(WHEELS_DATASET)", "id": "$(KAGGLE_USER)/$(WHEELS_DATASET)", "licenses": [{"name": "other"}]}' \
+	    > $(WHEELS_DIR)/dataset-metadata.json
+	@echo "$$(ls $(WHEELS_DIR)/*.whl | wc -l) wheels in $(WHEELS_DIR)/. Now run: make push-wheels"
+
+# vLLM must match the torch on Kaggle's image (2.10.0+cu128 as of 2026-08):
+# 0.19.1 is the last release built against torch 2.10. torch/nvidia/triton
+# wheels are stripped because the image already ships them.
+VLLM_VERSION    := 0.19.1
+VLLM_WHEELS_DIR := wheels-vllm
+VLLM_DATASET    := vllm-wheels
+
+wheels-vllm: ## Download vLLM $(VLLM_VERSION) closure (minus torch/CUDA libs) for offline Kaggle
+	rm -rf $(VLLM_WHEELS_DIR) && mkdir -p $(VLLM_WHEELS_DIR)
+	$(VENV_PIP) download "vllm==$(VLLM_VERSION)" -d $(VLLM_WHEELS_DIR) --only-binary=:all:
+	cd $(VLLM_WHEELS_DIR) && rm -f torch-* torchvision-* torchaudio-* nvidia_* triton-*
+	@echo '{"title": "$(VLLM_DATASET)", "id": "$(KAGGLE_USER)/$(VLLM_DATASET)", "licenses": [{"name": "other"}]}' \
+	    > $(VLLM_WHEELS_DIR)/dataset-metadata.json
+	@echo "$$(ls $(VLLM_WHEELS_DIR)/*.whl | wc -l) wheels in $(VLLM_WHEELS_DIR)/. Now run: make push-wheels-vllm"
+
+push-wheels-vllm: _check-kaggle ## Create/update the Kaggle dataset holding the vLLM wheels
+	@test -f $(VLLM_WHEELS_DIR)/dataset-metadata.json || { echo "Run 'make wheels-vllm' first."; exit 1; }
+	@if $(KAGGLE) datasets status $(KAGGLE_USER)/$(VLLM_DATASET) >/dev/null 2>&1; then \
+	    $(KAGGLE) datasets version -p $(VLLM_WHEELS_DIR) -m "update $$(date +%F)" --dir-mode zip; \
+	else \
+	    $(KAGGLE) datasets create -p $(VLLM_WHEELS_DIR) --dir-mode zip; \
+	fi
+	@echo "Dataset: https://www.kaggle.com/datasets/$(KAGGLE_USER)/$(VLLM_DATASET)"
+
+push-wheels: _check-kaggle ## Create/update the Kaggle dataset holding the wheels (attach it in kernel-metadata.json)
+	@test -f $(WHEELS_DIR)/dataset-metadata.json || { echo "Run 'make wheels' first."; exit 1; }
+	@if $(KAGGLE) datasets status $(KAGGLE_USER)/$(WHEELS_DATASET) >/dev/null 2>&1; then \
+	    $(KAGGLE) datasets version -p $(WHEELS_DIR) -m "update $$(date +%F)" --dir-mode zip; \
+	else \
+	    $(KAGGLE) datasets create -p $(WHEELS_DIR) --dir-mode zip; \
+	fi
+	@echo "Dataset: https://www.kaggle.com/datasets/$(KAGGLE_USER)/$(WHEELS_DATASET)"
 
 notebook: ## Splice agent/my_agent.py into notebooks/submission.ipynb
 	$(VENV_PY) scripts/build_notebook.py

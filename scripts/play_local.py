@@ -37,6 +37,9 @@ def load_my_agent_class():
     if spec is None or spec.loader is None:
         raise SystemExit("Could not load agent/my_agent.py")
     module = importlib.util.module_from_spec(spec)
+    # Register before exec: pydantic resolves postponed annotations
+    # (`from __future__ import annotations`) via sys.modules[cls.__module__].
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     if not hasattr(module, "MyAgent"):
         raise SystemExit("agent/my_agent.py must define a class named `MyAgent`")

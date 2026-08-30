@@ -20,3 +20,17 @@ reference/
 .DS_Store
 .idea/
 .vscode/
+
+# local secrets (vLLM host, API keys)
+.env
+
+# Offline wheel bundle for Kaggle (make wheels)
+wheels/
+wheels-vllm/
+
+# run log written by make play-local
+last_run.log
+run_*.log
+
+# autoresearch results (per-branch, untracked)
+results.tsv
