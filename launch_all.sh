@@ -9,8 +9,8 @@ GAMES=""
 MAX_PARALLEL=${MAX_PARALLEL:-4}
 run_game() {
   g=$1
-  timeout -k 30 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 300 > run_$g.log 2>&1
-  rc=$?; { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && echo '[HARNESS] timeout: killed after 45m' >> run_$g.log
+  timeout -k 30 2h .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1
+  rc=$?; { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && echo '[HARNESS] timeout: killed after 2h' >> run_$g.log
   echo "[HARNESS] exit code $rc" >> run_$g.log
 }
 for g in $(ls environment_files); do

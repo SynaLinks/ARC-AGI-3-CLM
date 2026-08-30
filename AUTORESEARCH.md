@@ -30,8 +30,7 @@ To set up a new experiment, work with the user to:
    vLLM server must answer: `curl -s $HOSTED_VLLM_API_BASE/models | head -c 300`.
    If not, tell the human to start it.
 5. **Agree on the target**: which games and step budget. Default:
-   `GAME=ls20,tr87,vc33,ft09` with the Makefile's default `STEPS` (200 actions per
-   game). Always several different games, covering both control schemes:
+   `GAME=ls20,tr87,vc33,ft09` with `--max-steps 200` (200 actions per game). Always several different games, covering both control schemes:
    `ls20` (7 levels) and `tr87` (6 levels) offer only the move actions
    `[1, 2, 3, 4]`, while `vc33` (7 levels) and `ft09` (6 levels) offer only
    `ACTION6`, the click with `x`/`y`. A change that only helps one game or
@@ -51,8 +50,8 @@ process per game in parallel, each writing its own log:
 
 ```
 for g in ls20 tr87 vc33 ft09; do
-  ( timeout -k 30 45m .venv/bin/python scripts/play_local.py --game $g --max-steps 300 > run_$g.log 2>&1;
-    rc=$?; { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && echo '[HARNESS] timeout: killed after 45m' >> run_$g.log;
+  ( timeout -k 30 2h .venv/bin/python scripts/play_local.py --game $g --max-steps 200 > run_$g.log 2>&1;
+    rc=$?; { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && echo '[HARNESS] timeout: killed after 2h' >> run_$g.log;
     echo "[HARNESS] exit code $rc" >> run_$g.log ) &
 done; wait $GAMES
 ```
@@ -63,27 +62,27 @@ the launchers therefore start `memwatch.sh`, which kills any python process
 above 3 GB RSS. The agent sees `process exited with code 137` as the
 snippet's error and carries on. Do not launch games without it.
 
-**Step cap is 300 since explore-then-replay (d39eb76):** play 1 is a 200-action
-unscored exploration, then a full reset opens the scored play 2 with 80 actions;
-`--max-steps` must cover both. Results before that commit used 200 and are not
-action-comparable, levels and first-level actions still are (first-level actions
-are counted from the full reset by `analyze.py`? no: they count all actions, so
-read them as play-2 actions minus 201).
+**Step cap is 200, time budget is 2 hours.** The binding budget is the
+wall-clock one: 200 actions is a ceiling the agent rarely reaches, so what an
+experiment measures is how much it achieves in two hours. A run is only
+comparable to runs with the same `GAME`, the same `--max-steps` and the same
+`timeout` (rows in `results.tsv` from the 45-minute era are not comparable to
+2-hour rows on actions or minutes; their levels are a lower bound).
 
 **Never run more than 4 games at once.** Each game process (agent host plus
 its Mirage sandbox) takes ~0.5 GB at init and grows ~3 MB per snippet; on
 2026-08-27 launching all 25 games in parallel exhausted the machine's 16 GB
 and the OOM killer took the desktop down. To sweep every game use
 `launch_all.sh`, which runs the same command through a bounded pool
-(`MAX_PARALLEL=4` by default, 6 at the very most); a full 25-game sweep at
-4-wide takes about 5 hours.
+(`MAX_PARALLEL=4` by default, 6 at the very most); at 2 hours per game a full
+25-game sweep at 4-wide takes about 13 hours.
 
 One `play_local.py` process per game, output redirected to `run_<g>.log`,
-each under `timeout 45m`: the game is killed (SIGTERM; SIGINT does not stop
+each under `timeout 2h`: the game is killed (SIGTERM; SIGINT does not stop
 it, the agent sits inside its event loop) when the wall-clock budget runs
 out, a `[HARNESS]` line records it, and `analyze.py` then shows it as
 `killed` with the levels and actions it reached. **Every experiment therefore has the
-same fixed time budget per game, 45 minutes**, like a fixed training budget:
+same fixed time budget per game, 2 hours**, like a fixed training budget:
 the question is how much the agent achieves inside it, and the step cap is
 only a ceiling. (`make play-parallel` runs the same four games without the
 time cap; do not use it for experiments.) The four processes share
@@ -115,12 +114,18 @@ context: each is several MB of debug blocks. Read them only through
   `environment_files/` from the agent, nothing that would not transfer to an
   unseen game. The competition runs on hidden games.
 
-**The goal is simple: clear levels fast, on every game, inside the 45-minute
-budget.** Two numbers, read from `python analyze.py`:
+**The goal is simple: clear levels fast, on every game, inside the 2-hour
+budget.** Three numbers, read from `python analyze.py`:
 
 1. `levels`: total levels completed over the four games (the sum of the
    `RESULT` lines), higher is better.
-2. `first`: actions needed to clear the first level of each game (the `first
+2. `max`: the highest level each game ever reached, resets included (the `max`
+   column of the per-game table). A game over sends the agent back to level 0,
+   so `levels` alone hides progress that was made and then lost; `max` is the
+   depth the agent actually got to. It is never lower than `levels`, and a run
+   where `max` climbs while `levels` stays flat is one where the agent
+   understands the game but keeps dying.
+3. `first`: actions needed to clear the first level of each game (the `first
    level` column of the per-game table; `-` when the game was never cleared).
    Lower is better. The speed at which the agent clears the first level is
    the best single indicator of how well it discovers a game's mechanics, and
@@ -130,8 +135,8 @@ A change is an improvement when it does not lose levels on any game and
 either clears more levels in total or clears first levels sooner (compare
 the per-game `first` values, not just their sum: a change that halves one
 game's first-level cost and doubles another's is not a win, it is
-overfitting). Ties are broken by total actions, then by the wall-clock time
-of the run. Runs are capped by `STEPS` actions per game, so an agent that
+overfitting). Ties on levels are broken by `max` (deeper is better), then by
+total actions, then by the wall-clock time of the run. Runs are capped by `STEPS` actions per game, so an agent that
 dithers loses levels to the budget, not just time.
 
 **Noise**: the agent is an LLM in a loop; two runs of the same code do not
@@ -188,10 +193,10 @@ three.arcprize.org so you can watch what the agent actually did.
 When an experiment is done, log it to `results.tsv` (tab-separated, NOT
 comma-separated — commas break in descriptions).
 
-The TSV has a header row and 8 columns:
+The TSV has a header row and 9 columns:
 
 ```
-commit    levels    per_game    first    actions    minutes    status    description
+commit    levels    per_game    max_per_game    first    actions    minutes    status    description
 ```
 
 1. git commit hash (short, 7 chars)
@@ -199,27 +204,31 @@ commit    levels    per_game    first    actions    minutes    status    descrip
 3. levels completed per game, one value per game in `GAME` order, joined with
    `/` (e.g. `1/0/2/0`; it sums to column 2) — use `-/-/-/-` for crashes.
    `analyze.py` prints this string under the TOTAL row of its table.
-4. actions to the first level, one value per game in `GAME` order, joined
+4. the max level reached per game, resets included, one value per game in
+   `GAME` order, joined with `/` (e.g. `2/0/2/1`). Each slot is >= the same
+   slot of column 3; a gap means the agent got there and then lost it to a
+   game over. `analyze.py` prints this string too, right under column 3's.
+5. actions to the first level, one value per game in `GAME` order, joined
    with `/`, `-` for a game that never cleared one (e.g. `37/-/-/12`) — use
    `-/-/-/-` for crashes
-5. total actions used over the games (e.g. 637) — use 0 for crashes
-6. wall-clock minutes of the slowest game, round to .1f (45.0 when it ran to
+6. total actions used over the games (e.g. 637) — use 0 for crashes
+7. wall-clock minutes of the slowest game, round to .1f (120.0 when it ran to
    the budget) — use 0.0 for crashes
-7. status: `keep`, `discard`, or `crash`
-8. short text description of what this experiment tried
+8. status: `keep`, `discard`, or `crash`
+9. short text description of what this experiment tried
 
-Columns 3 and 4 have one slot per game of the run's `GAME` set, so a row is
+Columns 3, 4 and 5 have one slot per game of the run's `GAME` set, so a row is
 only comparable to rows with the same set; when a run uses a different set,
 say so in the description.
 
 Example:
 
 ```
-commit    levels    per_game    first    actions    minutes    status    description
-a1b2c3d    1    0/0/0/1    -/-/-/58    800    231.3    keep    baseline
-b2c3d4e    3    1/0/0/2    41/-/-/49    757    202.0    keep    drop the code examples from the prompt
-c3d4e5f    3    2/0/0/1    39/-/-/120    800    248.2    discard    raise MAX_ITERATIONS to 25 (ft09 first level much slower)
-d4e5f6g    0    -/-/-/-    -/-/-/-    0    0.0    crash    plan over sub-frames (IndexError in verify_world_model)
+commit    levels    per_game    max_per_game    first    actions    minutes    status    description
+a1b2c3d    1    0/0/0/1    1/0/0/1    -/-/-/58    800    120.0    keep    baseline
+b2c3d4e    3    1/0/0/2    2/1/0/2    41/-/-/49    757    120.0    keep    drop the code examples from the prompt
+c3d4e5f    3    2/0/0/1    2/0/0/1    39/-/-/120    800    120.0    discard    raise MAX_ITERATIONS to 25 (ft09 first level much slower)
+d4e5f6g    0    -/-/-/-    -/-/-/-    -/-/-/-    0    0.0    crash    plan over sub-frames (IndexError in verify_world_model)
 ```
 
 ## The experiment loop
@@ -255,9 +264,9 @@ branch so that you can iterate. If you feel like you're getting stuck in some
 way, you can rewind but you should probably do this very very sparingly (if
 ever).
 
-**Timeout**: every game is capped at 45 minutes by the `timeout` on the
+**Timeout**: every game is capped at 2 hours by the `timeout` on the
 launch command (use it exactly as written: `wait` blocks until every game
-has finished or been killed), so an experiment lasts 45 minutes plus startup, whatever
+has finished or been killed), so an experiment lasts 2 hours plus startup, whatever
 the agent does. A game
 that ends `killed` is not a failure, it is the normal end of the budget;
 its levels and actions count. Only a game with no `[AGENT]` events at all,
@@ -297,7 +306,7 @@ changes to the prompt structure, the primitive set or the planner. The loop
 runs until the human interrupts you, period.
 
 As an example use case, a user might leave you running while they sleep. With
-one experiment every ~50 minutes, that is about 8–10 experiments over a night:
+one experiment every ~2 hours, that is about 4 experiments over a night:
 choose them well, and prefer ideas that address what the last run's
 `analyze.py` output showed on all four games rather than on one.
 The user then wakes up to experimental results, all completed by you while

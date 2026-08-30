@@ -251,24 +251,21 @@ def analyze(plain, agent, blocks, replays=()):
     }
     per_game = OrderedDict()
     for g in summary["games"]:
-        per_game[g] = {"game": g, "actions": 0, "levels": 0, "first_level": None,
-                       "minutes": 0.0, "state": None, "investigations": 0, "snippets": 0, "errors": 0,
-                       "explore_actions": 0, "explore_levels": 0, "replay": False}
+        per_game[g] = {"game": g, "actions": 0, "levels": 0, "max_level": 0, "first_level": None,
+                       "minutes": 0.0, "state": None, "investigations": 0, "snippets": 0, "errors": 0}
     for e in agent:
         row = per_game.get(e.get("game"))
         if row is None:
             continue
         if e.get("state"):
             row["state"] = e["state"]
-        if "FULL RESET" in e["message"]:
-            # explore-then-replay: the scored play starts here
-            row["explore_actions"], row["explore_levels"] = row["actions"], row["levels"]
-            row["actions"], row["levels"], row["first_level"], row["replay"] = 0, 0, None, True
-            continue
         if e["kind"] == "play":
             row["actions"] += 1
         elif e["kind"] == "level":
             m = re.search(r"levels (\d+) -> (\d+)", e["message"])
+            if m:
+                # the highest level the game ever reached, resets included
+                row["max_level"] = max(row["max_level"], int(m.group(2)))
             if m and int(m.group(2)) < int(m.group(1)):
                 continue  # a reset, not a clear
             row["levels"] += 1
@@ -287,8 +284,8 @@ def analyze(plain, agent, blocks, replays=()):
         row = per_game.get(r["game"])
         if row:
             row["state"], row["levels"] = r["state"], r["levels"]
-            if not row["replay"]:
-                row["actions"] = r["actions"]
+            row["max_level"] = max(row["max_level"], r["levels"])
+            row["actions"] = r["actions"]
     for g, row in per_game.items():
         evs = [e for e in agent if e.get("game") == g]
         row["last_event"] = evs[-1]["time"] if evs else None
@@ -307,6 +304,7 @@ def analyze(plain, agent, blocks, replays=()):
     summary["first_levels"] = "/".join("-" if r["first_level"] is None else str(r["first_level"])
                                        for r in per_game.values())
     summary["levels_per_game"] = "/".join(str(r["levels"]) for r in per_game.values())
+    summary["max_level_per_game"] = "/".join(str(r["max_level"]) for r in per_game.values())
     last_play = plays[-1]["time"] if plays else None
     if last_play and agent:
         summary["agent"]["seconds_since_last_action"] = (to_seconds(agent[-1]["time"]) - to_seconds(last_play)) % 86400
@@ -390,19 +388,21 @@ def fmt_seconds(s):
 
 
 def print_table(rows, total_minutes, note=""):
-    print(f"{'game':8} {'levels':>6} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
+    print(f"{'game':8} {'levels':>6} {'max':>4} {'first level':>11} {'actions':>7} {'minutes':>7} {'invest':>6} "
           f"{'snippets':>8} {'errors':>6}  {'state':13} status")
     for r in rows:
         status = r["status"] + (f" (last event {r['last_event']})" if r["status"] == "running" and r["last_event"] else "")
-        print(f"{r['game']:8} {r['levels']:6} {('-' if r['first_level'] is None else r['first_level']):>11} "
+        print(f"{r['game']:8} {r['levels']:6} {r.get('max_level', 0):4} {('-' if r['first_level'] is None else r['first_level']):>11} "
               f"{r['actions']:7} {r['minutes']:7.1f} {r['investigations']:6} {r['snippets']:8} "
               f"{r['errors']:6}  {(r['state'] or '?'):13} {status}")
     first = "/".join("-" if r["first_level"] is None else str(r["first_level"]) for r in rows)
     per_game = "/".join(str(r["levels"]) for r in rows)
-    print(f"{'TOTAL':8} {sum(r['levels'] for r in rows):6} {first:>11} {sum(r['actions'] for r in rows):7} "
-          f"{total_minutes:7.1f}{note}")
-    print(f"{'':8} {per_game:>6}  levels per game ({'/'.join(r['game'] for r in rows)}), "
-          f"results.tsv column 3")
+    max_per_game = "/".join(str(r.get("max_level", 0)) for r in rows)
+    print(f"{'TOTAL':8} {sum(r['levels'] for r in rows):6} {sum(r.get('max_level', 0) for r in rows):4} "
+          f"{first:>11} {sum(r['actions'] for r in rows):7} {total_minutes:7.1f}{note}")
+    games = "/".join(r["game"] for r in rows)
+    print(f"{'':8} {per_game:>6}  levels per game ({games}), results.tsv column 3")
+    print(f"{'':8} {max_per_game:>6}  max level per game ({games}), results.tsv column 4")
 
 
 def print_report(summary, agent, args):
