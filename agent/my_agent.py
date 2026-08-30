@@ -167,33 +167,31 @@ COLORMAP = (
     "f=purple. Treat them as opaque IDs; the names are just for reference."
 )
 
-MEMORY_TEMPLATE = """# Memory
+MEMORY_TEMPLATE = """# Objective ledger
 
-A briefing for the next session, which wakes up with this file and the
-library but none of this session's reasoning. Keep it a briefing, never a
-journal: short lines, and delete what proved wrong instead of leaving it.
-Positions are written `(x=<col>, y=<row>)` and boxes `x<c0>-<c1>, y<r0>-<r1>`,
-matching `grid[y, x]` and `render_grid(grid, x0, y0, x1, y1)`.
+The one thing neither the frames nor the library can tell your next turn:
+which win and loss conditions have been proposed, and which of them the
+record has already killed. Nothing else belongs here. The controls and the
+mechanics live in the `world_model_*` primitives and `verify_world_model`
+judges them; the board lives in the frames. Describe neither.
 
-## Levels description
-<!-- Which levels have been completed at least once, and a concise 
-description of each of them -->
+One line per candidate, oldest first, its state in the brackets:
+  [ ] untested   [~] being tested   [x] ruled out   [v] confirmed
+Positions are `(x=<col>, y=<row>)`, boxes `x<c0>-<c1>, y<r0>-<r1>`.
 
-## Working model
-<!-- the controls, the mechanics, the objective — each marked `checked`
-     (verified against the frames) or `assumed`; which world_model_* rules
-     and predicates are written and pass verify_world_model -->
+## is_won
+<!-- [ ] <expression over grid> -- u=0.50. Test: <the cheapest probe that fires it>
+     [~] <expression> -- plan submitted at step N, predicted win at step M
+     [x] <expression> -- step N: <fired on a frame that did not clear | reached and nothing happened | missed the win frame>
+     [v] <expression> -- cleared level N at step S, u=0.25
+     A [x] line is never deleted or rewritten: it is what stops the next turn
+     from proposing the same thing again. -->
 
-## Win conditions
-<!-- one line per candidate is_won with the uncertainty that last judged it:
-     `<expression> - uncertainty 0.50 (untested: no win on the record yet)` /
-     `ruled out: <expression> - uncertainty 0.80, fired at steps 41,58,77`
-     Lower is better, 0.5 means the record cannot tell yet.
-     Delete a candidate the record has falsified; never keep it "just in case". -->
+## is_game_over
+<!-- same lines, for the losing condition -->
 
-## Working memory
-<!-- this level: where the avatar/pieces are, what was tried, and one
-     "ruled out: <specific falsified probe>" line per falsified probe -->
+## Levels cleared
+<!-- level N -- step S, by <the one thing that did it> -->
 """
 
 FINAL_INSTRUCTIONS = """Return the action plan to play next. The result must
@@ -224,53 +222,35 @@ in order to look.
 
 ## Your memory: MEMORY.md
 
-You maintain a memory across attempts in `/MEMORY.md`. Each run starts with
-no recollection of the previous ones: everything you learned survives only
-through this file and the primitive library. It is a briefing for your next
-self, not a journal, and it has three sections:
+Each turn starts with no recollection of the previous ones. Three things
+survive a turn: the frames, the primitive library, and `/MEMORY.md`. The
+library already carries everything you know about the controls and the
+mechanics (the `world_model_*` rules, judged every turn by
+`verify_world_model`); the frames carry the board. MEMORY.md carries the one
+thing neither can: the **objective ledger**, a todo list of `is_won` and
+`is_game_over` candidates with their state, `[ ]` untested, `[~]` being
+tested, `[x]` ruled out, `[v]` confirmed. It exists so that no turn proposes
+a hypothesis an earlier turn already killed, and so that a test one turn
+started is read out by the next.
 
-- **Levels description**: Which levels have been completed at least once,
-  and a concise description of each.
-- **Working model**: Your current best understanding of the game\
-  the controls, the mechanics, and the objective each
-  marked `verified` (verified against the frames using `verify_world_model`) 
-  or `assumed`;
-- **Win conditions**: One line per candidate `is_won`, with the
-  `uncertainty["is_won"]` that last judged it, and a `ruled out:`
-  line for each one the record has falsified. This is the list the next
-  turn and the next run start from instead of guessing again.
-- **Working memory**: Your current attempt — the level, the avatar's position, 
-  your plan and next step, what you have tried, and what this level's evidence \
-  has ruled out, this is destined to your future self on next run.
+Do not write the board, the positions, the mechanics or a narrative of the
+turn into it. Anything that changes when an action is played is stale the
+moment you write it; the frames are the record of that.
 
-Read it first on every run with `read_memory()` tool, and update it with
-`update_memory(...)` tool, whenever you check or falsify something, update it
-before you submit. Keep it short, mark facts rather than narrating attempts, delete
-what proved wrong instead of leaving it. When a level is completed, keep the
-model and clear the working memory for the next level.
-
-Update memory at the moment you learn something, not at the end of the turn:
-the run can be cut off at any point, and every fact that is only in your
-reasoning is lost. In particular, do the `update_memory` call BEFORE any
-further analysis or snippet when:
-- `levels_completed` went up since the previous frames: record in **Levels
-  description** what was done to clear the level (the final position or
-  action that triggered it) and the objective it reveals, promote the
-  objective to `checked` in **Working model**, delete every hypothesis it
-  falsified, and clear **Working memory** for the new level.
-- a probe falsified a hypothesis: replace the hypothesis line with a
-  "ruled out: ..." line right away.
-- a probe written as the next step has been played and answered: replace
-  the "NEXT: ..." line with its outcome and the new next step. A working
-  memory whose next step is already done sends the next turn back through
-  the same analysis.
-- a `world_model_*` rule or predicate starts (or stops) passing
-  `verify_world_model`.
-- `uncertainty["is_won"]` moved: a candidate became more or less credible,
-  so update its line -- and if it fired where nothing cleared, write its
-  `ruled out:` line now.
-A memory that still lists a falsified objective as the plan is worse than an
-empty one: your next self will follow it.
+Read it first, with `read_memory()`. Then, with `update_memory(...)`,
+write the ledger line at the moment the state changes, not at the end of
+the turn (a turn can be cut off at any point):
+- you propose an objective: add its `[ ]` line, with the cheapest probe
+  that would make it fire, BEFORE you start testing it. Check the `[x]`
+  lines first: a candidate already there is dead, do not re-propose it in
+  other words.
+- you submit the plan that tests one: mark it `[~]` with the step and the
+  predicted win step, so the next turn knows what to look at first.
+- the record answers: `[x]` with the step and the reason (fired on a frame
+  that did not clear, reached and nothing happened, missed a real win), or
+  `[v]` with the level it cleared. A `[x]` line is never deleted.
+- `levels_completed` went up: one line in **Levels cleared** with what did
+  it, and the `[v]` on the candidate it confirms.
 
 ## Tools
 
@@ -328,13 +308,12 @@ One number, low is good:
 `plan` counts it against any plan whose search had to write off a predicted
 death.
 
-The loop, every turn: read **Win conditions** from `MEMORY.md`, set `is_won`
-to the best surviving candidate, run `verify_world_model`, then
-`update_memory` with what its uncertainty just told you: narrowed, widened, or
-ruled out. Do that write immediately, not at the end of the turn. A candidate
-that survives a turn with more frames behind it is stronger than one that
-survived a turn with fewer; a candidate that has just fired on a frame the game
-did not clear is dead, so delete it rather than tuning it twice.
+The loop, every turn: read the ledger, look first at any `[~]` line (the
+frames since its step are the answer to that test: mark it `[x]` or `[v]`),
+set `is_won` to the best surviving candidate, run `verify_world_model`, and
+if it now fires on a frame the game did not clear, write its `[x]` line
+before anything else. A candidate the record just killed is dead: do not
+tune it twice, propose the next one.
 
 When you reach what looks like the goal and nothing happens, the win
 depends on something `is_won` ignores: `diff_grid` the frames around the
@@ -2221,7 +2200,7 @@ def build_native_tools(primitive_library, sandbox=None):
         return await primitive_library.read_primitives(names)
 
     async def read_memory():
-        """Reads the game briefing file.
+        """Reads the objective ledger: is_won / is_game_over candidates and their state.
 
         Returns:
             dict[str, str]: Dictionary containing ``/MEMORY.md`` text under
@@ -2232,7 +2211,7 @@ def build_native_tools(primitive_library, sandbox=None):
         return {"content": content}
 
     async def update_memory(content: str, old: Optional[str] = None):
-        """Updates the game briefing file.
+        """Updates the objective ledger (/MEMORY.md).
 
         Args:
             content (str): Replacement contents for ``/MEMORY.md`` when
