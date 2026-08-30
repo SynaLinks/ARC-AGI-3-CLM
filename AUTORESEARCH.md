@@ -59,8 +59,13 @@ done; wait $GAMES
 **Memory watchdog.** A snippet with a runaway loop (an `append` in a loop
 that never advances) fills 11 GB in 40 s, faster than the sandbox timeout;
 the launchers therefore start `memwatch.sh`, which kills any python process
-above 3 GB RSS. The agent sees `process exited with code 137` as the
-snippet's error and carries on. Do not launch games without it.
+above `LIMIT_MB` (the launchers pass 4500). The Mirage sandbox runs inside
+the agent process, so the limit has to sit above the host's own growth:
+~2 GB after an hour of snippets, ~3 GB on a heavy-reasoning game (tr87 was
+killed at 3007 MB at 42 min under the old 3000 MB limit on 2026-08-30). A
+memwatch kill ends the game with exit 137, which the launcher labels like the
+budget kill: when a game goes silent before its 2h, check `memwatch.out`.
+Do not launch games without it.
 
 **Step cap is 200, time budget is 2 hours.** The binding budget is the
 wall-clock one: 200 actions is a ceiling the agent rarely reaches, so what an

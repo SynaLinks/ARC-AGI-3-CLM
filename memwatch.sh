@@ -1,5 +1,8 @@
 #!/bin/bash
-# Kill any python process whose RSS exceeds LIMIT_MB (default 3000). Runaway
+# Kill any python process whose RSS exceeds LIMIT_MB (default 3000; the 2h
+# launchers pass 4500: the agent host itself, Mirage sandbox included, reaches
+# 2-3 GB after an hour of snippets, and a runaway still crosses 4.5 GB in
+# seconds). Runaway
 # agent snippets (an infinite loop appending to a list) fill 11 GB in ~40 s,
 # faster than the sandbox timeout; the kernel OOM killer then takes the desktop
 # down (2026-08-27). Run alongside a launch; stop it with kill.
