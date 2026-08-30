@@ -104,6 +104,7 @@ BUILTINS = set(dir(builtins))
 # Names the sandbox defines for every snippet; a primitive may use them freely.
 SANDBOX_GLOBALS = {"inputs"}
 
+MEMTRACE = os.getenv("MEMTRACE", "") not in ("", "0")
 MAX_ITERATIONS = 15
 TIMEOUT = 120
 MEMORY_FILE = "MEMORY.md"
@@ -2614,6 +2615,26 @@ class MyAgent(Agent):
     def name(self) -> str:
         return f"{super().name}.{self.MAX_ACTIONS}"
 
+    def memtrace(self, step: int) -> None:
+        """MEMTRACE=1: log the host's top allocation sites and their growth
+        since the previous investigation, to find what a 2h run retains."""
+        import tracemalloc
+        if not tracemalloc.is_tracing():
+            tracemalloc.start(8)
+            self._memtrace_prev = None
+            return
+        snap = tracemalloc.take_snapshot()
+        rss = int(open("/proc/self/status").read().split("VmRSS:")[1].split()[0]) // 1024
+        total = sum(st.size for st in snap.statistics("filename")) // (1024 * 1024)
+        LOG.info("memtrace step=%d rss=%dMB traced=%dMB", step, rss, total)
+        key = "lineno"
+        stats = snap.compare_to(self._memtrace_prev, key) if self._memtrace_prev else snap.statistics(key)
+        for st in stats[:8]:
+            frame = st.traceback[0]
+            LOG.info("memtrace   %+.1fMB (%.1fMB, %d blocks) %s:%d", getattr(st, "size_diff", st.size) / 1e6,
+                     st.size / 1e6, st.count, frame.filename[-70:], frame.lineno)
+        self._memtrace_prev = snap
+
     def is_done(self, frames: list[FrameData], latest_frame: FrameData) -> bool:
         # Stop once we win. Don't stop on GAME_OVER — we want to RESET and retry.
         return latest_frame.state is GameState.WIN
@@ -2703,6 +2724,8 @@ class MyAgent(Agent):
 
         if not self.plan:
             self.investigations += 1
+            if MEMTRACE:
+                self.memtrace(step)
             LOG.info("investigate #%d start step=%d frames=%d subframes=%d state=%s levels=%d available=%s",
                      self.investigations, step, len(frames), len(latest_frame.frame or []),
                      state, latest_frame.levels_completed, latest_frame.available_actions)

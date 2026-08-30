@@ -53,7 +53,8 @@ def parse_log(path):
         if BLOCK_START.match(line):
             j = i + 1
             while j < n and not BLOCK_START.match(lines[j]) and not AGENT_LINE.match(lines[j]) \
-                    and not GAME_LINE.match(lines[j]) and not RESULT_LINE.match(lines[j]):
+                    and not GAME_LINE.match(lines[j]) and not RESULT_LINE.match(lines[j]) \
+                    and not lines[j].startswith("[HARNESS]"):
                 j += 1
             blocks.append(parse_block(lines[i + 1:j]))
             i = j
@@ -351,6 +352,33 @@ def analyze(plain, agent, blocks, replays=()):
     # Memory updates from the tool inputs (content is what the model wrote).
     memories = [b["payload"] for b in inputs if b["name"] == "update_memory" and isinstance(b["payload"], dict)]
     summary["last_memory"] = memories[-1] if memories else None
+    # Rebuild the file: the last read_memory output, then every update after it
+    # replayed (append inserts after `old`, or at the end; `old` alone edits;
+    # neither replaces the file).
+    text, start = None, -1
+    for i, b in enumerate(blocks):
+        if b["name"] == "read_memory" and b["kind"] == "output":
+            payload = b["payload"][0] if isinstance(b["payload"], list) and b["payload"] else b["payload"]
+            if isinstance(payload, dict) and "content" in payload:
+                text, start = payload["content"], i
+    if text is not None:
+        for b in blocks[start + 1:]:
+            if b["name"] != "update_memory" or b["kind"] != "input" or not isinstance(b["payload"], dict):
+                continue
+            content, old, append = b["payload"].get("content", ""), b["payload"].get("old"), b["payload"].get("append")
+            if old is None and append:
+                text = text.rstrip("\n") + "\n" + content.strip("\n") + "\n"
+            elif old is None:
+                text = content
+            elif text.count(old) == 1:
+                if append:
+                    end = text.index(old) + len(old)
+                    line_end = text.find("\n", end)
+                    line_end = len(text) if line_end == -1 else line_end
+                    text = text[:line_end] + "\n" + content.strip("\n") + text[line_end:]
+                else:
+                    text = text.replace(old, content, 1)
+    summary["memory_file"] = text
 
     # Model outputs: reasoning + content sizes.
     reasoning = []
@@ -470,6 +498,9 @@ def print_report(summary, agent, args):
 
     if args.memory:
         print()
+        if summary.get("memory_file"):
+            print("MEMORY.md (last read_memory + later updates replayed):")
+            print("  " + summary["memory_file"].replace("\n", "\n  "))
         print("last memory update:")
         m = summary["last_memory"]
         if not m:
